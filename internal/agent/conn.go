@@ -58,7 +58,7 @@ func (c *conn) upstream() agent.ExtendedAgent {
 	if path == "" || c.a.isOwnSocket(path) {
 		return nil
 	}
-	nc, err := dialUnix(path, 2*time.Second)
+	nc, err := dialAgent(path, 2*time.Second)
 	if err != nil {
 		c.a.log.Debug("upstream agent unavailable", "socket", path, "error", err)
 		return nil

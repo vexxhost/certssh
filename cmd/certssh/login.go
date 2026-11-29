@@ -16,6 +16,7 @@ import (
 	"github.com/vexxhost/certssh/internal/agent"
 	"github.com/vexxhost/certssh/internal/backend"
 	"github.com/vexxhost/certssh/internal/backends"
+	"github.com/vexxhost/certssh/internal/browser"
 	"github.com/vexxhost/certssh/internal/config"
 	"github.com/vexxhost/certssh/internal/knownhosts"
 	"github.com/vexxhost/certssh/internal/profile"
@@ -141,7 +142,7 @@ func cmdLogin(g *globals, args []string) error {
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	sess, err := b.Login(sigCtx, *persona, backend.LoginOptions{
-		Token: *token, Out: g.errOut, OpenURL: openBrowser, NoBrowser: *noBrowser,
+		Token: *token, Out: g.errOut, OpenURL: browser.Open, NoBrowser: *noBrowser,
 	})
 	if err != nil {
 		return fmt.Errorf("login failed: %w", err)

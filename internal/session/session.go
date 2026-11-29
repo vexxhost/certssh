@@ -38,6 +38,9 @@ func (s Store) Load(context string) (*backend.Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	if data, err = unprotect(data); err != nil {
+		return nil, fmt.Errorf("%s: %w", s.Path(context), err)
+	}
 	var sess backend.Session
 	if err := json.Unmarshal(data, &sess); err != nil {
 		return nil, fmt.Errorf("%s: %w", s.Path(context), err)
@@ -55,13 +58,18 @@ func (s Store) ModTime(context string) time.Time {
 	return fi.ModTime()
 }
 
-// Save writes a session readable only by the user.
+// Save writes a session readable only by the user. On Windows, where file
+// modes do not restrict access, the content is also encrypted for the user
+// with DPAPI.
 func (s Store) Save(sess *backend.Session) error {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(sess, "", "  ")
 	if err != nil {
+		return err
+	}
+	if data, err = protect(data); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(s.Dir, ".session-*")

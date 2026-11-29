@@ -28,7 +28,7 @@ Commands:
   logout             Revoke the session and drop its certificates
   status             Show the agent, sessions and certificates
   agent              Run the agent in the foreground
-  agent install      Run the agent as a user service (launchd or systemd)
+  agent install      Run the agent as a user service (launchd, systemd or a logon task)
   agent uninstall    Remove the user service
   trust              Trust the context's host CA in ~/.ssh/known_hosts
   contexts           List contexts
@@ -142,18 +142,9 @@ func newFlagSet(g *globals, name, synopsis string) *flag.FlagSet {
 	return fs
 }
 
-// sameSocket reports whether two socket paths name the same file.
-func sameSocket(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	if filepath.Clean(a) == filepath.Clean(b) {
-		return true
-	}
-	fa, errA := os.Stat(a)
-	fb, errB := os.Stat(b)
-	return errA == nil && errB == nil && os.SameFile(fa, fb)
-}
+// sameSocket reports whether two socket paths (or named pipes) name the same
+// agent endpoint.
+func sameSocket(a, b string) bool { return agent.SameSocket(a, b) }
 
 func tilde(p string) string {
 	h, err := os.UserHomeDir()

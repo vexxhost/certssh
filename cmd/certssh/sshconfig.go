@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -52,6 +53,9 @@ func agentHint(socket, configFile string) string {
 		return ""
 	}
 	if !fromConfig {
+		if runtime.GOOS == "windows" {
+			return fmt.Sprintf("ssh is not using the certssh agent. Set it for your account, then open a new terminal:\n\n    setx SSH_AUTH_SOCK %s\n", socket)
+		}
 		return fmt.Sprintf("ssh is not using the certssh agent. Add this to your shell profile:\n\n    export SSH_AUTH_SOCK=%s\n", tilde(socket))
 	}
 	if path == "" {

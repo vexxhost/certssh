@@ -23,14 +23,25 @@ jobs:
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
+      - name: golangci-lint (windows)
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        env:
+          GOOS: windows
+        with:
+          version: v2.15.0
       - run: go mod tidy -diff
 
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # windows-2025 ships OpenSSH 9.5, which sends session-bind; the
+        # OpenSSH tests run the system ssh.exe against the agent's pipe.
+        os: [ubuntu-latest, macos-latest, windows-2025]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -42,7 +53,12 @@ jobs:
           curl -fsSLo /tmp/openbao.deb "https://github.com/openbao/openbao/releases/download/v${OPENBAO_VERSION}/openbao_${OPENBAO_VERSION}_linux_amd64.deb"
           sudo dpkg -i /tmp/openbao.deb
           echo "BAO_BIN=/usr/bin/bao" >> "$GITHUB_ENV"
-      - run: go test -race -coverprofile=coverage.out ./...
+      - name: Windows OpenSSH version
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '& "$env:SystemRoot\System32\OpenSSH\ssh.exe" -V'
+      # The race detector needs cgo, which the Windows runner does not set up.
+      - run: go test ${{ runner.os != 'Windows' && '-race' || '' }} -coverprofile=coverage.out ./...
         env:
           REQUIRE_SSH: "1"
       - run: go tool cover -func=coverage.out | tail -1

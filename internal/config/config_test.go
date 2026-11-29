@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/vexxhost/certssh/internal/profile"
@@ -55,6 +56,9 @@ func TestValidate(t *testing.T) {
 }
 
 func TestSaveSkipsUnchangedAndRefusesNixStore(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("relies on Unix directory modes and symlinks")
+	}
 	dir := t.TempDir()
 	store := filepath.Join(dir, "nix", "store", "abc-certssh-config.yaml")
 	if err := os.MkdirAll(filepath.Dir(store), 0o755); err != nil {
