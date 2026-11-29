@@ -40,8 +40,11 @@ type Options struct {
 	// Upstream overrides the configured upstream agent; "none" disables it.
 	Upstream   string
 	KnownHosts string
-	Sessions   session.Store
-	Logger     *slog.Logger
+	// SystemKnownHosts is the machine-wide known_hosts file, read after
+	// KnownHosts; "none" disables it.
+	SystemKnownHosts string
+	Sessions         session.Store
+	Logger           *slog.Logger
 	// Open creates backends; tests replace it.
 	Open func(name string, c *config.Context) (backend.Backend, error)
 	Now  func() time.Time
@@ -80,6 +83,9 @@ func New(opts Options) (*Agent, error) {
 	}
 	if opts.KnownHosts == "" {
 		opts.KnownHosts = config.KnownHostsFile()
+	}
+	if opts.SystemKnownHosts == "" {
+		opts.SystemKnownHosts = config.SystemKnownHostsFile()
 	}
 	if opts.Sessions.Dir == "" {
 		opts.Sessions = session.Store{Dir: filepath.Join(config.Dir(), "sessions")}
@@ -200,8 +206,21 @@ func (a *Agent) snapshot() (*config.Config, []*contextState, string) {
 	return a.cfg, list, a.upstream
 }
 
+// knownHostsFiles are the user's known_hosts, then the system's.
+func (a *Agent) knownHostsFiles() []string {
+	files := []string{a.knownHosts}
+	if sys := a.opts.SystemKnownHosts; sys != "" && sys != "none" {
+		files = append(files, sys)
+	}
+	return files
+}
+
 func (a *Agent) caKeysFromKnownHosts(context string) []ssh.PublicKey {
-	return knownhosts.CAKeys(a.knownHosts, context)
+	var keys []ssh.PublicKey
+	for _, f := range a.knownHostsFiles() {
+		keys = append(keys, knownhosts.CAKeys(f, context)...)
+	}
+	return keys
 }
 
 // Signs returns how many certificates the agent has requested from CAs.
@@ -307,9 +326,12 @@ func (a *Agent) resolve(hostKey ssh.PublicKey, persona string) resolution {
 	if cert, ok := key.(*ssh.Certificate); ok {
 		key = cert.Key
 	}
-	names := knownhosts.HostsFor(a.knownHosts, key)
+	var names []string
+	for _, f := range a.knownHostsFiles() {
+		names = append(names, knownhosts.HostsFor(f, key)...)
+	}
 	if len(names) == 0 {
-		return resolution{reason: certReason + ", and the key is not in " + a.knownHosts}
+		return resolution{reason: certReason + ", and the key is not in " + strings.Join(a.knownHostsFiles(), " or ")}
 	}
 	for _, cs := range contexts {
 		persona := personaFor(cs)

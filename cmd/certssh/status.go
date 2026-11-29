@@ -76,6 +76,9 @@ func cmdStatus(g *globals, args []string) error {
 		if name == cfg.Current {
 			current = " (current)"
 		}
+		if cfg.IsManaged(name) {
+			current += " (managed by " + cfg.SystemFile() + ")"
+		}
 		fmt.Fprintf(w, "Context\t%s%s\t%s %s\n", name, current, ctx.BackendName(), ctx.Address)
 		sess, serr := store.Load(name)
 		switch {

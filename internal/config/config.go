@@ -32,9 +32,19 @@ type Config struct {
 	Agent    Agent               `yaml:"agent,omitempty"`
 
 	path string
-	// saved is the configuration as last read or written, so Save can skip
+	// saved is the user's file as last read or written, so Save can skip
 	// writing a file that would not change.
 	saved []byte
+
+	// The administrator's system file, layered under the user's: its
+	// contexts are managed (users cannot change them) and every agent
+	// setting it makes is enforced.
+	systemPath    string
+	managed       map[string]string // context name -> its YAML as loaded
+	systemCurrent string
+	systemAgent   []string // agent keys the system file sets
+	userCurrent   string
+	userAgent     Agent
 }
 
 // Context is one certificate authority and how to log in to it.
@@ -155,41 +165,236 @@ func DefaultPath() string {
 	return filepath.Join(Dir(), "config.yaml")
 }
 
-// Load reads the configuration file; a missing file is an empty config.
+// SystemPath is the administrator's configuration file, layered under every
+// user's: %ProgramData%\certssh\config.yaml on Windows,
+// /Library/Application Support/certssh/config.yaml on macOS and
+// /etc/certssh/config.yaml elsewhere. CERTSSH_SYSTEM_CONFIG overrides it;
+// set to an empty value, it disables the system file.
+func SystemPath() string {
+	p, _ := systemPath()
+	return p
+}
+
+// systemPath also reports whether the file must be shown to be under the
+// administrator's control: a path the user chose themselves affects only
+// them.
+func systemPath() (string, bool) {
+	if p, ok := os.LookupEnv("CERTSSH_SYSTEM_CONFIG"); ok {
+		return p, false
+	}
+	return defaultSystemPath(), true
+}
+
+// SystemKnownHostsFile is the machine-wide known_hosts file OpenSSH reads,
+// where an administrator can install the host CA for every user. It is ""
+// when the file does not exist or users other than administrators can
+// change it. CERTSSH_SYSTEM_KNOWN_HOSTS overrides it; empty disables it.
+func SystemKnownHostsFile() string {
+	if p, ok := os.LookupEnv("CERTSSH_SYSTEM_KNOWN_HOSTS"); ok {
+		return p
+	}
+	p := defaultSystemKnownHosts()
+	if checkSystemFile(p) != nil {
+		return ""
+	}
+	return p
+}
+
+// Load reads the user's configuration file, a missing file being an empty
+// config, layered over the system file when there is one.
 func Load(path string) (*Config, error) {
 	if path == "" {
 		path = DefaultPath()
 	}
 	c := &Config{path: path}
 	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return c, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	if err := yaml.Unmarshal(data, c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	c.path = path
+	c.userCurrent, c.userAgent = c.Current, c.Agent
+	if sys, check := systemPath(); sys != "" && sys != path {
+		if err := c.layer(sys, check); err != nil {
+			return nil, err
+		}
+	}
 	if err := c.Validate(); err != nil {
+		if c.systemPath != "" {
+			return nil, fmt.Errorf("%s (with %s): %w", path, c.systemPath, err)
+		}
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	c.saved, _ = yaml.Marshal(c)
+	user, err := c.userLayer()
+	if err != nil {
+		return nil, err
+	}
+	c.saved, _ = yaml.Marshal(user)
 	return c, nil
+}
+
+// layer adds the system file's contexts as managed contexts, uses its
+// current context unless the user picked one of their own, and enforces
+// every agent setting it makes.
+func (c *Config) layer(sys string, check bool) error {
+	data, err := os.ReadFile(sys)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if check {
+		if err := checkSystemFile(sys); err != nil {
+			return fmt.Errorf("refusing the system configuration: %w", err)
+		}
+	}
+	var s Config
+	if err := yaml.Unmarshal(data, &s); err != nil {
+		return fmt.Errorf("%s: %w", sys, err)
+	}
+	c.systemPath = sys
+	c.managed = map[string]string{}
+	if c.Contexts == nil && len(s.Contexts) > 0 {
+		c.Contexts = map[string]*Context{}
+	}
+	for name, ctx := range s.Contexts {
+		if _, dup := c.Contexts[name]; dup {
+			return fmt.Errorf("context %q is managed by %s; remove it from %s", name, sys, c.path)
+		}
+		y, err := yaml.Marshal(ctx)
+		if err != nil {
+			return err
+		}
+		c.managed[name] = string(y)
+		c.Contexts[name] = ctx
+	}
+	c.systemCurrent = s.Current
+	if c.Current == "" || c.Contexts[c.Current] == nil {
+		c.Current = s.Current
+	}
+	sysAgent, err := toMap(s.Agent)
+	if err != nil {
+		return err
+	}
+	if len(sysAgent) > 0 {
+		merged, err := toMap(c.Agent)
+		if err != nil {
+			return err
+		}
+		for k, v := range sysAgent {
+			merged[k] = v
+			c.systemAgent = append(c.systemAgent, k)
+		}
+		if err := fromMap(merged, &c.Agent); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// userLayer is what belongs in the user's file: their own contexts, their
+// own choice of current context, and the agent settings the system file
+// leaves to them. Changing a managed context is refused.
+func (c *Config) userLayer() (*Config, error) {
+	if c.systemPath == "" {
+		return c, nil
+	}
+	u := &Config{Current: c.Current}
+	for name, ctx := range c.Contexts {
+		if orig, ok := c.managed[name]; ok {
+			cur, err := yaml.Marshal(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if string(cur) != orig {
+				return nil, fmt.Errorf("context %q is managed by %s; ask your administrator to change it there", name, c.systemPath)
+			}
+			continue
+		}
+		if u.Contexts == nil {
+			u.Contexts = map[string]*Context{}
+		}
+		u.Contexts[name] = ctx
+	}
+	if c.userCurrent == "" && c.Current == c.systemCurrent {
+		u.Current = ""
+	}
+	agent, err := toMap(c.Agent)
+	if err != nil {
+		return nil, err
+	}
+	mine, err := toMap(c.userAgent)
+	if err != nil {
+		return nil, err
+	}
+	for _, k := range c.systemAgent {
+		if v, ok := mine[k]; ok {
+			agent[k] = v
+		} else {
+			delete(agent, k)
+		}
+	}
+	if err := fromMap(agent, &u.Agent); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+func toMap(a Agent) (map[string]any, error) {
+	data, err := yaml.Marshal(a)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]any{}
+	if err := yaml.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func fromMap(m map[string]any, a *Agent) error {
+	data, err := yaml.Marshal(m)
+	if err != nil {
+		return err
+	}
+	*a = Agent{}
+	return yaml.Unmarshal(data, a)
 }
 
 // Path is the file this config was loaded from.
 func (c *Config) Path() string { return c.path }
 
-// Save writes the configuration file atomically when it changed. A file
-// that is a symlink (a dotfiles checkout) is written through; one that
+// SystemFile is the system file layered under this config, if any.
+func (c *Config) SystemFile() string { return c.systemPath }
+
+// CheckManaged reports an error when a managed context was changed, before
+// anything (such as a login) is done with the change.
+func (c *Config) CheckManaged() error {
+	_, err := c.userLayer()
+	return err
+}
+
+// IsManaged reports whether a context comes from the system file.
+func (c *Config) IsManaged(name string) bool {
+	_, ok := c.managed[name]
+	return ok
+}
+
+// Save writes the user's configuration file atomically when it changed. A
+// file that is a symlink (a dotfiles checkout) is written through; one that
 // resolves into the Nix store is refused with an explanation.
 func (c *Config) Save() error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
-	data, err := yaml.Marshal(c)
+	user, err := c.userLayer()
+	if err != nil {
+		return err
+	}
+	data, err := yaml.Marshal(user)
 	if err != nil {
 		return err
 	}

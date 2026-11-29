@@ -263,6 +263,35 @@ profiles:
     hosts: ["*.staging.example.com", "!bastion.staging.example.com"]
 ```
 
+### System configuration
+
+An administrator can configure certssh for every user of a machine with a
+system file in the same format: `%ProgramData%\certssh\config.yaml` on
+Windows, `/Library/Application Support/certssh/config.yaml` on macOS and
+`/etc/certssh/config.yaml` elsewhere (`CERTSSH_SYSTEM_CONFIG` overrides the
+path). With it, users only run `certssh login`:
+
+```yaml
+current: openbao.example.com
+contexts:
+  openbao.example.com:
+    address: https://openbao.example.com
+    login:
+      human: {method: oidc, mount: entra}
+```
+
+certssh refuses a system file that someone other than root (on Windows,
+SYSTEM, Administrators or TrustedInstaller) owns or can change, along with
+its directory. Ordinary users may create files under `%ProgramData%`, so
+create `%ProgramData%\certssh` as an administrator before handing out the
+file (the MSI does). Contexts from the system file are managed: users cannot
+redefine or change them, and `certssh status` marks them. Users can still add their own contexts
+and pick their own current context. Every `agent` setting in the system file
+is enforced; the rest stay the user's. The host CA can likewise be trusted for
+everyone with its `@cert-authority ... certssh:<context>` line in the system
+known_hosts file (`%ProgramData%\ssh\ssh_known_hosts` on Windows,
+`/etc/ssh/ssh_known_hosts` elsewhere), which both OpenSSH and certssh read.
+
 Hosts are `ssh_config`-style patterns (`*`, `?`, `!` to exclude) or CIDRs.
 With `principals: many` every principal goes in one certificate and profiles
 only bound what is requested.

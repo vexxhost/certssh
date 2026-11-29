@@ -112,7 +112,8 @@ func newEnv(t *testing.T, mutate func(*config.Config)) *env {
 		logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
 	e.agent, err = New(Options{ConfigPath: e.cfgPath, Socket: e.socket, Upstream: "none",
-		KnownHosts: e.knownHosts, Sessions: e.store, Logger: logger})
+		KnownHosts: e.knownHosts, SystemKnownHosts: filepath.Join(dir, "ssh_known_hosts"),
+		Sessions: e.store, Logger: logger})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -667,6 +668,22 @@ func TestUpstreamKeysAreOffered(t *testing.T) {
 	f.Close()
 	if err := e.ssh(srv, "git.example.com"); err != nil {
 		t.Fatalf("upstream key did not work through certssh: %v", err)
+	}
+}
+
+func TestHostCAFromTheSystemKnownHosts(t *testing.T) {
+	e := newEnv(t, nil)
+	if changed, err := knownhosts.Remove(e.knownHosts, "test"); err != nil || !changed {
+		t.Fatalf("removing the user's host CA line: %v %v", changed, err)
+	}
+	if _, err := knownhosts.Install(e.agent.opts.SystemKnownHosts, "test", nil, []ssh.PublicKey{e.hostCA.PublicKey()}); err != nil {
+		t.Fatal(err)
+	}
+	b, done := e.bindTo(t, e.hostCert(t, "infra-1"), false)
+	defer done()
+	keys, err := b.List()
+	if err != nil || len(keys) != 1 || !strings.HasPrefix(keys[0].Comment, "certssh:test env:infra") {
+		t.Fatalf("host CA in the system file was not used: %v %v", keys, err)
 	}
 }
 
