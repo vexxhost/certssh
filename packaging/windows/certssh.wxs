@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  certssh MSI, built with WiX v5:
+
+    wix build packaging/windows/certssh.wxs -arch x64 -ext WixToolset.Util.wixext \
+      -d Version=1.2.3 -d BinDir=path\to\exes -o certssh-1.2.3-x64.msi
+
+  Installs certssh.exe and certsshw.exe for every user, adds them to PATH,
+  and registers the "certssh" service, which starts the agent in each
+  signed-in user's session. Set SET_AUTH_SOCK=0 to leave SSH_AUTH_SOCK alone.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="certssh"
+           Manufacturer="VEXXHOST"
+           Version="$(Version)"
+           UpgradeCode="96784178-29C2-4C32-B75E-590D27F22C26"
+           Scope="perMachine"
+           Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of certssh is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/vexxhost/certssh" />
+    <Property Id="SET_AUTH_SOCK" Value="1" Secure="yes" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="certssh">
+        <Component Id="Cli">
+          <File Id="CertsshExe" Source="$(BinDir)\certssh.exe" KeyPath="yes" />
+          <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="yes" Permanent="no" />
+        </Component>
+        <!-- The service and the agents it starts both run certsshw.exe, the
+             build without a console window. -->
+        <Component Id="Launcher">
+          <File Id="CertsshwExe" Source="$(BinDir)\certsshw.exe" KeyPath="yes" />
+          <ServiceInstall Id="LauncherService"
+                          Name="certssh"
+                          DisplayName="certssh agent launcher"
+                          Description="Starts the certssh SSH agent in each signed-in user's session."
+                          Type="ownProcess"
+                          Start="auto"
+                          ErrorControl="normal"
+                          Account="LocalSystem"
+                          Arguments="service run">
+            <util:ServiceConfig FirstFailureActionType="restart"
+                                SecondFailureActionType="restart"
+                                ThirdFailureActionType="restart"
+                                RestartServiceDelayInSeconds="10"
+                                ResetPeriodInDays="1" />
+          </ServiceInstall>
+          <!-- Stopping the service ends the agents, so an upgrade replaces
+               the binaries and the new service starts new agents. -->
+          <ServiceControl Id="LauncherControl" Name="certssh" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <!-- %ProgramData%\certssh holds the system configuration and the
+         launcher's log. Users may create files under %ProgramData% by
+         default, and certssh refuses a system configuration they could
+         change, so only SYSTEM and Administrators may write here. -->
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DATAFOLDER" Name="certssh">
+        <Component Id="DataFolder" Guid="6B2ECFFF-D2C8-4A74-A483-1129105898AB">
+          <CreateFolder>
+            <PermissionEx Sddl="O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)" />
+          </CreateFolder>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <!-- One pipe per user, matching the agent's default, so ssh, Git and
+         VS Code find the agent with no per-user configuration. -->
+    <Component Id="AuthSock" Directory="TARGETDIR" Guid="E9EE6AAD-5E95-4BC7-9E07-DCC1BFD998FC" Condition="SET_AUTH_SOCK = 1">
+      <RegistryValue Root="HKLM"
+                     Key="SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+                     Name="SSH_AUTH_SOCK"
+                     Type="expandable"
+                     Value="\\.\pipe\certssh-%USERNAME%"
+                     KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Main" Title="certssh">
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="Launcher" />
+      <ComponentRef Id="DataFolder" />
+      <ComponentRef Id="AuthSock" />
+    </Feature>
+  </Package>
+</Wix>

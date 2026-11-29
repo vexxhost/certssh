@@ -63,6 +63,49 @@ jobs:
           REQUIRE_SSH: "1"
       - run: go tool cover -func=coverage.out | tail -1
 
+  # Builds both MSIs, then installs the x64 one, checks the service, the
+  # SSH_AUTH_SOCK variable and the data folder's permissions, and uninstalls.
+  msi:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Build the executables
+        shell: bash
+        run: |
+          for arch in amd64 arm64; do
+            GOOS=windows GOARCH=$arch go build -trimpath -o "dist/$arch/certssh.exe" ./cmd/certssh
+            GOOS=windows GOARCH=$arch go build -trimpath -ldflags "-H windowsgui" -o "dist/$arch/certsshw.exe" ./cmd/certssh
+          done
+      - name: Install WiX
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add --global WixToolset.Util.wixext/5.0.2
+      - name: Build the MSIs
+        shell: pwsh
+        run: |
+          ./packaging/windows/build-msi.ps1 -Version 0.0.1 -BinDir dist/amd64 -Arch x64 -Out dist/certssh-x64.msi
+          ./packaging/windows/build-msi.ps1 -Version 0.0.1 -BinDir dist/arm64 -Arch arm64 -Out dist/certssh-arm64.msi
+      # Intune runs remediations with Windows PowerShell 5.1 as SYSTEM.
+      - name: Check the Intune remediation scripts
+        shell: pwsh
+        run: |
+          $ps = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')
+          powershell.exe @ps packaging/windows/intune/detect.ps1
+          if ($LASTEXITCODE -ne 1) { throw 'detection must report drift on a clean machine' }
+          powershell.exe @ps packaging/windows/intune/remediate.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'remediation failed' }
+          powershell.exe @ps packaging/windows/intune/detect.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'detection still reports drift after remediation' }
+          $out = & dist/amd64/certssh.exe contexts 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch 'openbao.example.com') { throw "certssh did not load the remediated configuration: $out" }
+          Remove-Item (Join-Path $env:ProgramData 'certssh\config.yaml')
+      - name: Install, check and uninstall the MSI
+        shell: pwsh
+        run: ./packaging/windows/test-msi.ps1 -Msi dist/certssh-x64.msi
+
   e2e:
     runs-on: ubuntu-latest
     steps:

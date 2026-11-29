@@ -7,6 +7,10 @@ builds:
     goarch: [amd64, arm64]
     flags: [-trimpath]
     ldflags: ["-s -w -X main.version={{.Version}}"]
+    hooks:
+      post:
+        # Signs Windows binaries when the release job has Azure credentials.
+        - cmd: ./packaging/windows/sign.sh "{{ .Path }}"
   # The same program without a console window, for the agent that runs in
   # the background in the user's Windows session.
   - id: certsshw
@@ -17,6 +21,9 @@ builds:
     goarch: [amd64, arm64]
     flags: [-trimpath]
     ldflags: ["-s -w -H windowsgui -X main.version={{.Version}}"]
+    hooks:
+      post:
+        - cmd: ./packaging/windows/sign.sh "{{ .Path }}"
 archives:
   - formats: [tar.gz]
     # Windows archives also carry certsshw.exe.
