@@ -124,6 +124,13 @@ func (a *Agent) Reload() error {
 			old.mu.Lock()
 			old.sessionMod = time.Time{}
 			old.hostCAs = nil
+			// A key kept somewhere agent.key no longer asks for is replaced,
+			// along with the certificates signed for it.
+			if want := cfg.KeyFor(c); old.key != nil && old.keyStorage != want &&
+				(want != config.KeyTPMPreferred || old.keyStorage != config.KeyTPM) {
+				old.dropKeyLocked()
+				old.certs = map[string]*certEntry{}
+			}
 			old.mu.Unlock()
 			next[name] = old
 			continue
@@ -137,6 +144,13 @@ func (a *Agent) Reload() error {
 			return fmt.Errorf("context %q: %w", name, err)
 		}
 		next[name] = cs
+	}
+	for name, old := range a.contexts {
+		if next[name] != old {
+			old.mu.Lock()
+			old.dropKeyLocked()
+			old.mu.Unlock()
+		}
 	}
 	a.cfg, a.contexts = cfg, next
 	a.upstream = a.resolveUpstream(cfg)

@@ -100,7 +100,14 @@ func cmdStatus(g *globals, args []string) error {
 			continue
 		}
 		if c.Key != "" {
-			fmt.Fprintf(w, "Key\t%s\n", c.Key)
+			where := ""
+			switch c.KeyStorage {
+			case "tpm":
+				where = " (in the TPM)"
+			case "memory":
+				where = " (in memory)"
+			}
+			fmt.Fprintf(w, "Key\t%s%s\n", c.Key, where)
 		}
 		fmt.Fprintf(w, "Profiles\t%d\n", c.Profiles)
 		if len(c.Certificates) > 0 {

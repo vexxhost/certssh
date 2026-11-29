@@ -254,6 +254,7 @@ agent:
   unknown_host: recent             # what unrecognised hosts are offered: recent, all or none
   allow_forwarded: false           # sign for connections through a forwarded agent
   login_on_demand: false           # open the browser to log in when a host needs a certificate and there is no session
+  key: memory                      # where the agent keeps its key: memory, or on Windows tpm or tpm-preferred
 ```
 
 A profile file maps host names to principals, for hosts whose certificates
@@ -359,7 +360,13 @@ To revoke certificates before they expire, see
 
 ## Security
 
-- The private key exists only in the agent's memory.
+- The private key exists only in the agent's memory. On Windows,
+  `agent.key: tpm` creates it in the TPM instead (ECDSA P-256, which TPMs
+  implement and OpenSSH has accepted since 5.7), where it can be used but not
+  read or copied off the device; `tpm-preferred` falls back to memory on
+  machines without a TPM 2.0. A context's `key` setting overrides
+  `agent.key`. The TPM key is deleted when you log in again, log out, or the
+  agent stops.
 - Session tokens are stored mode 0600 under `~/.config/certssh/sessions/`.
 - A host's names and principal list are only trusted from a host
   certificate signed by the context's host CA (checked against the

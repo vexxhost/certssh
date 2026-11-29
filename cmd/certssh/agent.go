@@ -15,6 +15,7 @@ import (
 	"github.com/vexxhost/certssh/internal/browser"
 	"github.com/vexxhost/certssh/internal/config"
 	"github.com/vexxhost/certssh/internal/service"
+	"github.com/vexxhost/certssh/internal/tpmkey"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
@@ -91,6 +92,16 @@ func cmdAgent(g *globals, args []string) error {
 		return err
 	}
 	defer agent.RemoveSocket(path)
+	defer a.Close()
+	// Holding the socket means no other agent runs for this user, so TPM
+	// keys from an agent that was killed can go.
+	if tpmkey.Supported() {
+		if n, err := tpmkey.DeleteStale(); err != nil {
+			logger.Debug("cleaning up TPM keys failed", "error", err)
+		} else if n > 0 {
+			logger.Info("deleted TPM keys left by an earlier agent", "count", n)
+		}
+	}
 	st := a.Status()
 	logger.Info("agent listening", "socket", path, "version", version, "contexts", len(st.Contexts), "upstream", st.Upstream)
 

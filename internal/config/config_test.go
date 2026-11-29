@@ -51,8 +51,11 @@ func TestValidate(t *testing.T) {
 	if err := (&Config{Current: "missing"}).Validate(); err == nil {
 		t.Error("a missing current context must be rejected")
 	}
-	if err := (&Config{Agent: Agent{Key: "tpm"}}).Validate(); err == nil {
+	if err := (&Config{Agent: Agent{Key: "hsm"}}).Validate(); err == nil {
 		t.Error("unsupported key backends must be rejected")
+	}
+	if err := (&Config{Agent: Agent{Key: "tpm"}}).Validate(); (err == nil) != (runtime.GOOS == "windows") {
+		t.Errorf("TPM keys are accepted on Windows only: %v", err)
 	}
 }
 
