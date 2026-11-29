@@ -133,13 +133,7 @@ func (c *conn) List() ([]*agent.Key, error) {
 		c.a.log.Debug("host not recognised", "conn", c.id, "host", host, "why", res.reason)
 	}
 	if res.identified && certsAllowed {
-		var e *certEntry
-		var err error
-		if len(res.hinted) > 0 {
-			e, err = c.a.ensureFirst(res.cs, res.hinted, host)
-		} else {
-			e, err = c.a.ensure(res.cs, res.principals, host)
-		}
+		e, err := c.a.certificateFor(res, host)
 		switch {
 		case err == nil:
 			keys := []*agent.Key{certKey(e)}

@@ -48,7 +48,10 @@ type Options struct {
 	Logger           *slog.Logger
 	// Open creates backends; tests replace it.
 	Open func(name string, c *config.Context) (backend.Backend, error)
-	Now  func() time.Time
+	// OpenURL opens a login URL for agent.login_on_demand; nil disables
+	// logging in from the agent.
+	OpenURL func(string) error
+	Now     func() time.Time
 }
 
 // Agent is the running agent.

@@ -77,6 +77,9 @@ type contextState struct {
 	hostCAsAt  time.Time
 	lastWarn   time.Time
 
+	login       *loginAttempt // the login the agent is running, if any
+	loginFailed time.Time
+
 	group singleflight.Group
 }
 

@@ -121,6 +121,9 @@ type Agent struct {
 	// after the certificate.
 	OfferUpstreamOnMatch *bool  `yaml:"offer_upstream_on_match,omitempty"`
 	Key                  string `yaml:"key,omitempty"`
+	// LoginOnDemand has the agent open the browser to log in when a host
+	// needs a certificate and there is no usable session.
+	LoginOnDemand bool `yaml:"login_on_demand,omitempty"`
 }
 
 // Dir returns certssh's configuration directory.

@@ -253,6 +253,7 @@ agent:
   upstream: /run/user/1000/keyring/ssh   # another agent to pass through (default: SSH_AUTH_SOCK)
   unknown_host: recent             # what unrecognised hosts are offered: recent, all or none
   allow_forwarded: false           # sign for connections through a forwarded agent
+  login_on_demand: false           # open the browser to log in when a host needs a certificate and there is no session
 ```
 
 A profile file maps host names to principals, for hosts whose certificates
