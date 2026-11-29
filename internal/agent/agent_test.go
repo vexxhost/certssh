@@ -265,12 +265,15 @@ func requireSSH(t *testing.T) {
 // ssh runs the OpenSSH client against a server under a host name alias.
 func (e *env) ssh(s *server, alias string) error {
 	host, port, _ := net.SplitHostPort(s.addr)
+	// The agent is found through SSH_AUTH_SOCK, as installed. (Windows
+	// OpenSSH would read "\\\\" in an IdentityAgent option as one backslash.)
 	cmd := exec.Command(sshBinary(), "-F", os.DevNull, "-p", port,
-		"-o", "IdentityAgent="+e.socket, "-o", "IdentityFile=none",
+		"-o", "IdentityAgent=SSH_AUTH_SOCK", "-o", "IdentityFile=none",
 		"-o", "UserKnownHostsFile="+e.knownHosts, "-o", "GlobalKnownHostsFile="+os.DevNull,
 		"-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias="+alias,
 		"-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR",
 		"user@"+host, "true")
+	cmd.Env = append(os.Environ(), "SSH_AUTH_SOCK="+e.socket)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, out)

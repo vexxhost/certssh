@@ -38,6 +38,15 @@ func TestPipeIsCreatedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
 	if _, err := Listen(path); err == nil || !strings.Contains(err.Error(), "already listening") {
 		t.Fatalf("a second listener on %s: %v", path, err)
 	}

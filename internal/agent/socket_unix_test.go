@@ -4,6 +4,7 @@ package agent
 
 import (
 	"net"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -15,7 +16,13 @@ func testListenRaw(path string) (net.Listener, error) { return net.Listen("unix"
 func sshBinary() string { return "ssh" }
 
 func TestListenReplacesAStaleSocket(t *testing.T) {
-	stale := filepath.Join(t.TempDir(), "stale.sock")
+	// Unix socket paths are limited to ~104 bytes; t.TempDir() can exceed it.
+	dir, err := os.MkdirTemp("", "certssh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	stale := filepath.Join(dir, "stale.sock")
 	l, err := net.Listen("unix", stale)
 	if err != nil {
 		t.Fatal(err)

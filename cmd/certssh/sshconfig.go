@@ -58,12 +58,18 @@ func agentHint(socket, configFile string) string {
 		}
 		return fmt.Sprintf("ssh is not using the certssh agent. Add this to your shell profile:\n\n    export SSH_AUTH_SOCK=%s\n", tilde(socket))
 	}
+	identityAgent := tilde(socket)
+	if runtime.GOOS == "windows" {
+		// ssh_config reads "\\" as one backslash, so a pipe path needs
+		// its backslashes doubled.
+		identityAgent = strings.ReplaceAll(socket, `\`, `\\`)
+	}
 	if path == "" {
-		return fmt.Sprintf("Your ssh config disables the agent (IdentityAgent none). To use certssh, set:\n\n    IdentityAgent %s\n", tilde(socket))
+		return fmt.Sprintf("Your ssh config disables the agent (IdentityAgent none). To use certssh, set:\n\n    IdentityAgent %s\n", identityAgent)
 	}
 	return fmt.Sprintf("Your ssh config sends agent requests to %[1]s (IdentityAgent), so ssh does not use certssh.\n"+
 		"Point ssh at certssh and keep that agent's keys available through it:\n\n"+
 		"    IdentityAgent %[2]s          # in ~/.ssh/config\n"+
 		"    agent: {upstream: %[1]s}     # in %[3]s, then restart the agent\n",
-		tilde(path), tilde(socket), tilde(configFile))
+		tilde(path), identityAgent, tilde(configFile))
 }
