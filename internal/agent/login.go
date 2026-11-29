@@ -23,6 +23,9 @@ const (
 	// loginCooldown keeps a failed or abandoned login from reopening the
 	// browser on every connection.
 	loginCooldown = 2 * time.Minute
+	// refreshEvery limits silent logins after a refusal, which pick up
+	// groups activated since the last login (Entra PIM, for example).
+	refreshEvery = 5 * time.Minute
 )
 
 type loginAttempt struct {
@@ -40,10 +43,46 @@ func (a *Agent) certificateFor(res resolution, host string) (*certEntry, error) 
 		return a.ensure(res.cs, res.principals, host)
 	}
 	e, err := get()
-	if (errors.Is(err, session.ErrNoSession) || errors.Is(err, backend.ErrSessionExpired)) && a.loginOnDemand(res.cs, host) {
+	switch {
+	case (errors.Is(err, session.ErrNoSession) || errors.Is(err, backend.ErrSessionExpired)) && a.loginOnDemand(res.cs, host):
+		e, err = get()
+	case errors.Is(err, backend.ErrDenied) && a.refreshGroups(res.cs, host):
 		e, err = get()
 	}
 	return e, err
+}
+
+// refreshGroups logs in again, silently, when the CA refused a principal and
+// the context signs in through Windows. Policies follow groups in the
+// sign-in token, so a group activated since the last login (through Entra
+// PIM, say) takes effect on the next connection with nothing for the user
+// to do. It reports whether there is a new session.
+func (a *Agent) refreshGroups(cs *contextState, host string) bool {
+	if cs.cfg.LoginFor(config.PersonaHuman).Method != "wam" {
+		return false
+	}
+	now := a.now()
+	cs.mu.Lock()
+	if cs.session == nil || cs.session.Persona == config.PersonaAgent ||
+		now.Sub(cs.session.IssuedAt) < time.Minute || now.Sub(cs.groupsRefreshed) < refreshEvery {
+		cs.mu.Unlock()
+		return false
+	}
+	cs.groupsRefreshed = now
+	cs.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sess, err := cs.backend.Login(ctx, config.PersonaHuman, backend.LoginOptions{Silent: true})
+	if err == nil {
+		sess.Context = cs.name
+		err = cs.store.Save(sess)
+	}
+	if err != nil {
+		a.log.Debug("logging in again for new groups failed", "context", cs.name, "error", err)
+		return false
+	}
+	a.log.Info("logged in again to pick up new group memberships", "context", cs.name, "host", host)
+	return true
 }
 
 // loginOnDemand logs in to the context through the browser, one login at a

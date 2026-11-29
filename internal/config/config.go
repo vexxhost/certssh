@@ -87,6 +87,15 @@ type Login struct {
 	// ListenAddress is where the client-mode callback listens; it must
 	// match a redirect URI allowed by the role.
 	ListenAddress string `yaml:"listen_address,omitempty"`
+	// ClientID, TenantID and Scope configure the wam method: Windows asks
+	// Entra ID for an access token for Scope on behalf of the ClientID
+	// application, and OpenBao's JWT mount (Mount) exchanges it for a token.
+	ClientID string `yaml:"client_id,omitempty"`
+	TenantID string `yaml:"tenant_id,omitempty"`
+	Scope    string `yaml:"scope,omitempty"`
+	// Fallback is the login to use when Windows cannot provide a token
+	// silently, and on other systems.
+	Fallback *Login `yaml:"fallback,omitempty"`
 }
 
 // CA names the SSH secrets engine mounts.
@@ -498,15 +507,19 @@ func (ctx *Context) validate() error {
 		return err
 	}
 	for persona, l := range ctx.Login {
-		switch l.Method {
-		case "", "oidc", "token":
-		default:
-			return fmt.Errorf("login.%s.method %q is not supported", persona, l.Method)
+		if err := l.validate("login." + persona); err != nil {
+			return err
 		}
-		switch l.Callback {
-		case "", "client", "direct", "device":
-		default:
-			return fmt.Errorf("login.%s.callback must be client, direct or device", persona)
+		if l.Method == "wam" && persona != PersonaHuman {
+			return fmt.Errorf("login.%s.method wam signs in as the Windows user, so it is for the human persona only", persona)
+		}
+		if f := l.Fallback; f != nil {
+			if err := f.validate("login." + persona + ".fallback"); err != nil {
+				return err
+			}
+			if f.Method == "wam" || f.Fallback != nil {
+				return fmt.Errorf("login.%s.fallback must be an oidc or token login", persona)
+			}
 		}
 	}
 	switch ctx.Profiles.Source {
@@ -524,6 +537,24 @@ func (ctx *Context) validate() error {
 	return profile.Validate(ctx.Profiles.Inline)
 }
 
+func (l Login) validate(field string) error {
+	switch l.Method {
+	case "", "oidc", "token":
+	case "wam":
+		if l.ClientID == "" || l.TenantID == "" || l.Scope == "" || l.Mount == "" {
+			return fmt.Errorf("%s: the wam method needs client_id, tenant_id, scope and mount (the JWT auth mount)", field)
+		}
+	default:
+		return fmt.Errorf("%s.method %q is not supported", field, l.Method)
+	}
+	switch l.Callback {
+	case "", "client", "direct", "device":
+	default:
+		return fmt.Errorf("%s.callback must be client, direct or device", field)
+	}
+	return nil
+}
+
 // BackendName returns the backend, defaulting to openbao.
 func (ctx *Context) BackendName() string {
 	if ctx.Backend == "" {
@@ -534,7 +565,15 @@ func (ctx *Context) BackendName() string {
 
 // LoginFor returns the login settings for a persona with defaults applied.
 func (ctx *Context) LoginFor(persona string) Login {
-	l := ctx.Login[persona]
+	l := withDefaults(ctx.Login[persona], persona)
+	if l.Fallback != nil {
+		f := withDefaults(*l.Fallback, persona)
+		l.Fallback = &f
+	}
+	return l
+}
+
+func withDefaults(l Login, persona string) Login {
 	if l.Method == "" {
 		l.Method = "oidc"
 	}
