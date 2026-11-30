@@ -83,16 +83,12 @@ func (a *Agent) runLogin(cs *contextState, l *loginAttempt, host string) {
 	ctx, cancel := context.WithTimeout(context.Background(), loginTimeout)
 	defer cancel()
 	a.log.Info("no usable session; opening the browser to log in", "context", cs.name, "host", host)
-	sess, err := cs.backend.Login(ctx, config.PersonaHuman, backend.LoginOptions{
+	sess, err := a.newSession(ctx, cs, backend.LoginOptions{
 		Out:     logWriter{a: a, context: cs.name},
 		OpenURL: a.opts.OpenURL,
 	})
 	if err == nil {
-		sess.Context = cs.name
-		err = cs.store.Save(sess)
-	}
-	if err == nil {
-		if _, _, terr := hostca.Install(ctx, cs.name, cs.cfg, cs.backend, a.knownHosts, a.opts.SystemKnownHosts); terr != nil {
+		if _, _, terr := hostca.Install(ctx, cs.name, cs.cfg, cs.backend, a.knownHosts, a.systemKnownHosts()); terr != nil {
 			a.log.Warn("trusting the host CA failed", "context", cs.name, "error", terr)
 		}
 	}
@@ -112,6 +108,17 @@ func (a *Agent) runLogin(cs *contextState, l *loginAttempt, host string) {
 		return
 	}
 	a.log.Info("logged in", "context", cs.name, "as", sess.DisplayName, "expires", sess.ExpiresAt.Format(time.RFC3339))
+}
+
+// newSession logs in to the context as a person and saves the session where
+// the CLI and later connections find it.
+func (a *Agent) newSession(ctx context.Context, cs *contextState, opts backend.LoginOptions) (*backend.Session, error) {
+	sess, err := cs.backend.Login(ctx, config.PersonaHuman, opts)
+	if err != nil {
+		return nil, err
+	}
+	sess.Context = cs.name
+	return sess, cs.store.Save(sess)
 }
 
 // logWriter passes what a login tells the user (such as the URL to open if
