@@ -25,7 +25,9 @@ const (
 )
 
 const (
-	pollEvery  = 5 * time.Second
+	// retryEvery is how often agents waiting out a backoff, or sessions the
+	// launcher could not start one in, are tried again.
+	retryEvery = 5 * time.Second
 	maxBackoff = time.Minute
 	// An agent that ran this long before exiting gets restarted at once.
 	healthyRun = time.Minute
@@ -40,12 +42,21 @@ type Launcher struct {
 	Log  *slog.Logger
 
 	agents map[uint32]*agentProc
+	exits  chan exit
+	done   chan struct{}
 	now    func() time.Time
 }
 
+// exit reports that an agent process ended. The goroutine waiting on the
+// process owns its handle and closes it after reading the exit code.
+type exit struct {
+	session uint32
+	pid     uint32
+	code    uint32
+}
+
 type agentProc struct {
-	process  windows.Handle // 0 while not running
-	pid      uint32
+	pid      uint32 // 0 while not running
 	started  time.Time
 	failures int
 	retryAt  time.Time
@@ -68,13 +79,16 @@ func IsService() bool {
 func (l *Launcher) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.Status) (bool, uint32) {
 	s <- svc.Status{State: svc.StartPending}
 	l.agents = map[uint32]*agentProc{}
+	l.exits = make(chan exit)
+	l.done = make(chan struct{})
+	defer close(l.done)
 	if l.now == nil {
 		l.now = time.Now
 	}
 	l.Log.Info("launcher started", "agent", l.Exe)
 	l.reconcile()
 	s <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange}
-	tick := time.NewTicker(pollEvery)
+	tick := time.NewTicker(retryEvery)
 	defer tick.Stop()
 	for {
 		select {
@@ -90,6 +104,9 @@ func (l *Launcher) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<- svc.
 			case svc.SessionChange:
 				l.sessionChanged(c.EventType, c.EventData)
 			}
+		case e := <-l.exits:
+			l.exited(e)
+			l.reconcile()
 		case <-tick.C:
 			l.reconcile()
 		}
@@ -100,14 +117,12 @@ func (l *Launcher) sessionChanged(event uint32, data uintptr) {
 	if data == 0 {
 		return
 	}
-	n := (*windows.WTSSESSION_NOTIFICATION)(unsafe.Pointer(data)) //nolint:gosec,govet // pointer passed by the service control manager
+	// The service control manager passes a pointer to the notification.
+	n := (*windows.WTSSESSION_NOTIFICATION)(*(*unsafe.Pointer)(unsafe.Pointer(&data))) //nolint:gosec // see above
 	switch event {
 	case wtsSessionLogoff:
 		// The agent ends with the session; forget it so the next logon
 		// starts fresh.
-		if a := l.agents[n.SessionID]; a != nil && a.process != 0 {
-			_ = windows.CloseHandle(a.process)
-		}
 		delete(l.agents, n.SessionID)
 	case wtsSessionLogon, wtsSessionUnlock, wtsConsoleConnect, wtsRemoteConnect:
 		if a := l.agents[n.SessionID]; a != nil {
@@ -117,29 +132,38 @@ func (l *Launcher) sessionChanged(event uint32, data uintptr) {
 	}
 }
 
-// reconcile notices agents that exited and starts one in every user session
-// that has none, backing off when an agent keeps failing.
+// exited records that an agent ended and when to start it again.
+func (l *Launcher) exited(e exit) {
+	a := l.agents[e.session]
+	if a == nil || a.pid != e.pid {
+		return // the session ended, or a newer agent already runs
+	}
+	now := l.now()
+	a.pid = 0
+	if now.Sub(a.started) >= healthyRun {
+		a.failures = 0
+	}
+	a.failures++
+	a.retryAt = now.Add(backoff(a.failures))
+	l.Log.Warn("agent exited", "session", e.session, "pid", e.pid, "exit_code", e.code, "restart_in", a.retryAt.Sub(now))
+}
+
+// watch waits for an agent process to end and reports it.
+func (l *Launcher) watch(session, pid uint32, h windows.Handle) {
+	_, _ = windows.WaitForSingleObject(h, windows.INFINITE)
+	var code uint32
+	_ = windows.GetExitCodeProcess(h, &code)
+	_ = windows.CloseHandle(h)
+	select {
+	case l.exits <- exit{session: session, pid: pid, code: code}:
+	case <-l.done:
+	}
+}
+
+// reconcile starts an agent in every user session that has none, backing
+// off when an agent keeps failing.
 func (l *Launcher) reconcile() {
 	now := l.now()
-	for session, a := range l.agents {
-		if a.process == 0 {
-			continue
-		}
-		ev, err := windows.WaitForSingleObject(a.process, 0)
-		if err != nil || ev != windows.WAIT_OBJECT_0 {
-			continue
-		}
-		var code uint32
-		_ = windows.GetExitCodeProcess(a.process, &code)
-		_ = windows.CloseHandle(a.process)
-		a.process = 0
-		if now.Sub(a.started) >= healthyRun {
-			a.failures = 0
-		}
-		a.failures++
-		a.retryAt = now.Add(backoff(a.failures))
-		l.Log.Warn("agent exited", "session", session, "pid", a.pid, "exit_code", code, "restart_in", a.retryAt.Sub(now))
-	}
 	sessions, err := userSessions()
 	if err != nil {
 		l.Log.Error("listing sessions failed", "error", err)
@@ -151,7 +175,7 @@ func (l *Launcher) reconcile() {
 			a = &agentProc{}
 			l.agents[session] = a
 		}
-		if a.process != 0 || now.Before(a.retryAt) {
+		if a.pid != 0 || now.Before(a.retryAt) {
 			continue
 		}
 		h, pid, err := l.spawn(session)
@@ -161,7 +185,8 @@ func (l *Launcher) reconcile() {
 			l.Log.Debug("starting agent failed", "session", session, "error", err)
 			continue
 		}
-		a.process, a.pid, a.started = h, pid, now
+		a.pid, a.started = pid, now
+		go l.watch(session, pid, h)
 		l.Log.Info("agent started", "session", session, "pid", pid)
 	}
 }
@@ -175,11 +200,15 @@ func backoff(failures int) time.Duration {
 	return min(d, maxBackoff)
 }
 
+// stopAll ends every agent. While its watcher holds the process handle, an
+// agent's PID cannot be reused by another process.
 func (l *Launcher) stopAll() {
 	for session, a := range l.agents {
-		if a.process != 0 {
-			_ = windows.TerminateProcess(a.process, 0)
-			_ = windows.CloseHandle(a.process)
+		if a.pid != 0 {
+			if h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, a.pid); err == nil {
+				_ = windows.TerminateProcess(h, 0)
+				_ = windows.CloseHandle(h)
+			}
 		}
 		delete(l.agents, session)
 	}

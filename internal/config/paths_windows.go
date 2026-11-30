@@ -39,7 +39,8 @@ func userName() string {
 	return "user"
 }
 
-func programData() string {
+// ProgramData is the machine-wide data directory, %ProgramData%.
+func ProgramData() string {
 	if d := os.Getenv("ProgramData"); d != "" {
 		return d
 	}
@@ -47,10 +48,10 @@ func programData() string {
 }
 
 func defaultSystemPath() string {
-	return filepath.Join(programData(), "certssh", "config.yaml")
+	return filepath.Join(ProgramData(), "certssh", "config.yaml")
 }
 
 // defaultSystemKnownHosts is where Windows OpenSSH reads global known hosts.
 func defaultSystemKnownHosts() string {
-	return filepath.Join(programData(), "ssh", "ssh_known_hosts")
+	return filepath.Join(ProgramData(), "ssh", "ssh_known_hosts")
 }

@@ -14,8 +14,6 @@ env:
   AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
   AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
   AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
-  JSIGN_VERSION: "7.6"
-  JSIGN_SHA256: 6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5
 
 jobs:
   goreleaser:
@@ -39,13 +37,7 @@ jobs:
           allow-no-subscriptions: true
       - name: Prepare code signing
         if: vars.AZURE_SIGNING_CLIENT_ID != ''
-        run: |
-          token=$(az account get-access-token --resource https://codesigning.azure.net --query accessToken -o tsv)
-          echo "::add-mask::$token"
-          echo "AZURE_SIGNING_TOKEN=$token" >> "$GITHUB_ENV"
-          curl -fsSLo "$RUNNER_TEMP/jsign.jar" "https://github.com/ebourg/jsign/releases/download/${JSIGN_VERSION}/jsign-${JSIGN_VERSION}.jar"
-          echo "${JSIGN_SHA256}  $RUNNER_TEMP/jsign.jar" | sha256sum -c -
-          echo "JSIGN_JAR=$RUNNER_TEMP/jsign.jar" >> "$GITHUB_ENV"
+        run: ./packaging/windows/setup-signing.sh
       - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         id: tap-token
         with:
@@ -99,14 +91,14 @@ jobs:
           client-id: ${{ vars.AZURE_SIGNING_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_SIGNING_TENANT_ID }}
           allow-no-subscriptions: true
+      - name: Prepare code signing
+        if: vars.AZURE_SIGNING_CLIENT_ID != ''
+        run: ./packaging/windows/setup-signing.sh
+      # Both MSIs in one jsign call, which fetches the signing certificate
+      # once.
       - name: Sign the MSIs
         if: vars.AZURE_SIGNING_CLIENT_ID != ''
-        run: |
-          token=$(az account get-access-token --resource https://codesigning.azure.net --query accessToken -o tsv)
-          echo "::add-mask::$token"
-          curl -fsSLo "$RUNNER_TEMP/jsign.jar" "https://github.com/ebourg/jsign/releases/download/${JSIGN_VERSION}/jsign-${JSIGN_VERSION}.jar"
-          echo "${JSIGN_SHA256}  $RUNNER_TEMP/jsign.jar" | sha256sum -c -
-          AZURE_SIGNING_TOKEN="$token" JSIGN_JAR="$RUNNER_TEMP/jsign.jar" ./packaging/windows/sign.sh dist/*.msi
+        run: ./packaging/windows/sign.sh dist/*.msi
       - name: Attach the MSIs to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
