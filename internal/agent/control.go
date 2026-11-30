@@ -130,7 +130,7 @@ func (a *Agent) Status() Status {
 }
 
 func dial(socket string) (agent.ExtendedAgent, net.Conn, error) {
-	c, err := dialUnix(socket, 2*time.Second)
+	c, err := dialAgent(socket, 2*time.Second)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -60,7 +61,7 @@ func TestInstallIsIdempotentAndScoped(t *testing.T) {
 	if !strings.HasPrefix(string(data), existing) {
 		t.Fatalf("user entries changed:\n%s", data)
 	}
-	if fi, _ := os.Stat(file); fi.Mode().Perm() != 0o644 {
+	if fi, _ := os.Stat(file); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o644 {
 		t.Fatalf("mode changed to %v", fi.Mode().Perm())
 	}
 

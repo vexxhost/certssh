@@ -1,13 +1,29 @@
 version: 2
 builds:
-  - main: ./cmd/certssh
+  - id: certssh
+    main: ./cmd/certssh
     env: [CGO_ENABLED=0]
-    goos: [linux, darwin]
+    goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
     flags: [-trimpath]
     ldflags: ["-s -w -X main.version={{.Version}}"]
+  # The same program without a console window, for the agent that runs in
+  # the background in the user's Windows session.
+  - id: certsshw
+    main: ./cmd/certssh
+    binary: certsshw
+    env: [CGO_ENABLED=0]
+    goos: [windows]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -H windowsgui -X main.version={{.Version}}"]
 archives:
   - formats: [tar.gz]
+    # Windows archives also carry certsshw.exe.
+    allow_different_binary_count: true
+    format_overrides:
+      - goos: windows
+        formats: [zip]
     files: [LICENSE, README.md]
 checksum:
   name_template: checksums.txt

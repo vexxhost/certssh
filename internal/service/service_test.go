@@ -1,12 +1,15 @@
 package service
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestRender(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	argv := []string{"/Users/a b/bin/certssh", "-config", "/tmp/c&d.yaml", "agent"}
 
@@ -14,7 +17,7 @@ func TestRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(mac.Path, "Library/LaunchAgents/"+Label+".plist") ||
+	if !strings.HasSuffix(filepath.ToSlash(mac.Path), "Library/LaunchAgents/"+Label+".plist") ||
 		!strings.Contains(mac.Content, "<string>/Users/a b/bin/certssh</string>") ||
 		!strings.Contains(mac.Content, "c&amp;d.yaml") || mac.RecordUpstream("x") {
 		t.Fatalf("plist:\n%s", mac.Content)
@@ -47,7 +50,7 @@ func TestRender(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := forOS("windows", argv, "", ""); err == nil {
-		t.Fatal("windows should be refused")
+	if _, err := forOS("plan9", argv, "", ""); err == nil {
+		t.Fatal("unsupported systems should be refused")
 	}
 }

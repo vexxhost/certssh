@@ -5,7 +5,6 @@
 package agent
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -152,27 +151,43 @@ func (a *Agent) resolveUpstream(cfg *config.Config) string {
 	if up == "" {
 		up = os.Getenv("SSH_AUTH_SOCK")
 	}
-	if up == "none" || up == "" {
+	if up == "none" {
 		return ""
 	}
-	up = config.Expand(up)
-	if a.isOwnSocket(up) {
-		return ""
+	if up != "" {
+		up = config.Expand(up)
+		if a.isOwnSocket(up) {
+			up = ""
+		}
+	}
+	// SSH_AUTH_SOCK usually points at certssh itself; on Windows the system
+	// agent still answers on its well-known pipe.
+	if up == "" && defaultUpstream != "" && !a.isOwnSocket(defaultUpstream) {
+		up = defaultUpstream
 	}
 	return up
 }
 
 func (a *Agent) isOwnSocket(p string) bool {
-	own := a.opts.Socket
-	if own == "" {
+	return SameSocket(p, a.opts.Socket)
+}
+
+// SameSocket reports whether two agent socket paths (or named pipes) name
+// the same endpoint.
+func SameSocket(a, b string) bool {
+	if a == "" || b == "" {
 		return false
 	}
-	if filepath.Clean(p) == filepath.Clean(own) {
+	if samePath(a, b) {
 		return true
 	}
-	fi1, err1 := os.Stat(p)
-	fi2, err2 := os.Stat(own)
-	return err1 == nil && err2 == nil && os.SameFile(fi1, fi2)
+	// Opening a named pipe to compare it would connect to it.
+	if isPipe(a) || isPipe(b) {
+		return false
+	}
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(fa, fb)
 }
 
 func (a *Agent) snapshot() (*config.Config, []*contextState, string) {
@@ -192,35 +207,10 @@ func (a *Agent) caKeysFromKnownHosts(context string) []ssh.PublicKey {
 // Signs returns how many certificates the agent has requested from CAs.
 func (a *Agent) Signs() int64 { return a.signs.Load() }
 
-// Listen creates the agent socket, replacing a stale one but refusing to
-// replace one another agent is serving.
+// Listen creates the agent socket (a named pipe on Windows) that only the
+// current user can use, refusing to take over one another agent is serving.
 func Listen(path string) (net.Listener, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	if _, err := os.Lstat(path); err == nil {
-		if c, err := dialUnix(path, time.Second); err == nil {
-			_ = c.Close()
-			return nil, fmt.Errorf("an agent is already listening on %s", path)
-		}
-		if err := os.Remove(path); err != nil {
-			return nil, err
-		}
-	}
-	l, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", path)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		_ = l.Close()
-		return nil, err
-	}
-	return l, nil
-}
-
-func dialUnix(path string, timeout time.Duration) (net.Conn, error) {
-	d := net.Dialer{Timeout: timeout}
-	return d.DialContext(context.Background(), "unix", path)
+	return listen(path)
 }
 
 // certTime converts an OpenSSH certificate timestamp; "forever" maps to the

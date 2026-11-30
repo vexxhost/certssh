@@ -10,7 +10,7 @@ buildGoModule {
   pname = "certssh";
   inherit version src;
 
-  vendorHash = "sha256-lQIA3VDPF1oSClhxerUjn8fwYPQAfWisBcpjuoz3Eao=";
+  vendorHash = "sha256-E4XgcMnAgT5a9gsQz+Pe5pAaaTGEDOHKwh7nxcGmqKU=";
 
   env.CGO_ENABLED = 0;
   ldflags = [

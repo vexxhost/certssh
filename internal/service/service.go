@@ -1,5 +1,5 @@
 // Package service installs the agent as a per-user service: a launchd agent
-// on macOS and a systemd user unit on Linux.
+// on macOS, a systemd user unit on Linux and a Run key entry on Windows.
 package service
 
 import (
@@ -32,7 +32,10 @@ type Service struct {
 	EnvContent string
 	// LogFile receives the agent's log under launchd.
 	LogFile string
-	run     func(name string, args ...string) error
+	// Argv is the agent's command line on Windows, started at logon from
+	// the user's Run key.
+	Argv []string
+	run  func(name string, args ...string) error
 }
 
 // Executable returns the path to run the agent from, preferring the name on
@@ -79,10 +82,32 @@ func forOS(goos string, argv []string, socket, stateDir string) (*Service, error
 		s.Content = unit(argv)
 		s.EnvFile = filepath.Join(cfgHome, "environment.d", "50-certssh.conf")
 		s.EnvContent = "SSH_AUTH_SOCK=" + socket + "\n"
+	case "windows":
+		s.Path = `HKCU\` + runKey + `\` + runValue
+		s.Argv = windowlessArgv(argv)
+		s.Content = commandLine(s.Argv)
+		s.EnvContent = socket
 	default:
 		return nil, fmt.Errorf("installing a service is not supported on %s; run certssh agent from your session instead", goos)
 	}
 	return s, nil
+}
+
+// windowlessArgv runs certsshw.exe, the same program built without a
+// console window, when it is installed next to certssh.exe.
+func windowlessArgv(argv []string) []string {
+	if len(argv) == 0 {
+		return argv
+	}
+	dir, base := filepath.Split(argv[0])
+	if !strings.EqualFold(base, "certssh.exe") {
+		return argv
+	}
+	w := filepath.Join(dir, "certsshw.exe")
+	if _, err := os.Stat(w); err != nil {
+		return argv
+	}
+	return append([]string{w}, argv[1:]...)
 }
 
 func plist(argv []string, logFile string) string {
@@ -146,14 +171,20 @@ func (s *Service) RecordUpstream(string) bool { return s.OS == "linux" }
 
 // EnvHint explains how non-shell programs get SSH_AUTH_SOCK.
 func (s *Service) EnvHint() string {
-	if s.OS == "linux" {
+	switch s.OS {
+	case "linux":
 		return "Programs started by systemd --user pick it up from " + s.EnvFile + " after your next login."
+	case "windows":
+		return "New terminals and editors see SSH_AUTH_SOCK=" + s.EnvContent + "; restart the ones that were already open."
 	}
 	return ""
 }
 
 // Install writes the definition and starts the service.
 func (s *Service) Install() error {
+	if s.OS == "windows" {
+		return s.installWindows()
+	}
 	if err := writeFile(s.Path, s.Content); err != nil {
 		return err
 	}
@@ -187,6 +218,8 @@ func (s *Service) Uninstall() error {
 		_ = s.run("launchctl", "bootout", "gui/"+strconv.Itoa(os.Getuid()), s.Path)
 	case "linux":
 		_ = s.run("systemctl", "--user", "disable", "--now", UnitName)
+	case "windows":
+		return s.uninstallWindows()
 	}
 	var errs []error
 	for _, p := range []string{s.Path, s.EnvFile} {

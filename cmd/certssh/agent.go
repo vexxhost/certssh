@@ -6,12 +6,15 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
 	"github.com/vexxhost/certssh/internal/agent"
 	"github.com/vexxhost/certssh/internal/config"
 	"github.com/vexxhost/certssh/internal/service"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 const managedServiceArg = "-managed-service"
@@ -20,14 +23,17 @@ func cmdAgent(g *globals, args []string) error {
 	// The installed service puts this internal marker first. Consume it before
 	// registering user-facing flags so it remains in the process command line
 	// for package upgrades without appearing in help.
+	managed := false
 	if len(args) > 0 && args[0] == managedServiceArg {
 		args = args[1:]
+		managed = true
 	}
-	fs := newFlagSet(g, "agent", "agent [-socket path] [-upstream path|none]")
-	socket := fs.String("socket", "", "socket to listen on (default: agent.socket in the config, or ~/.certssh/agent.sock)")
+	fs := newFlagSet(g, "agent", "agent [-socket path] [-upstream path|none] [-log-file path]")
+	socket := fs.String("socket", "", "socket to listen on (default: agent.socket in the config, or "+config.DefaultSocket()+")")
 	upstream := fs.String("upstream", "", "upstream agent socket, or none (default: agent.upstream, or SSH_AUTH_SOCK)")
 	level := fs.String("log-level", "info", "log level: debug, info, warn or error")
 	format := fs.String("log-format", "text", "log format: text or json")
+	logPath := fs.String("log-file", "", "write the log to this file, keeping one older copy past 10 MB (default: stderr)")
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return err
 	}
@@ -35,13 +41,27 @@ func cmdAgent(g *globals, args []string) error {
 	if err := lvl.UnmarshalText([]byte(*level)); err != nil {
 		return fmt.Errorf("-log-level: %w", err)
 	}
+	// On Windows the managed agent runs as certsshw.exe, which has no
+	// console to write to.
+	if *logPath == "" && managed && runtime.GOOS == "windows" {
+		*logPath = filepath.Join(config.StateDir(), "agent.log")
+	}
+	out := g.errOut
+	if *logPath != "" {
+		if err := os.MkdirAll(filepath.Dir(*logPath), 0o700); err != nil {
+			return fmt.Errorf("-log-file: %w", err)
+		}
+		logs := &lumberjack.Logger{Filename: *logPath, MaxSize: 10, MaxBackups: 1}
+		defer logs.Close()
+		out = logs
+	}
 	opts := &slog.HandlerOptions{Level: lvl}
 	var logger *slog.Logger
 	switch *format {
 	case "text":
-		logger = slog.New(slog.NewTextHandler(g.errOut, opts))
+		logger = slog.New(slog.NewTextHandler(out, opts))
 	case "json":
-		logger = slog.New(slog.NewJSONHandler(g.errOut, opts))
+		logger = slog.New(slog.NewJSONHandler(out, opts))
 	default:
 		return errors.New("-log-format must be text or json")
 	}
@@ -68,7 +88,7 @@ func cmdAgent(g *globals, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(path)
+	defer agent.RemoveSocket(path)
 	st := a.Status()
 	logger.Info("agent listening", "socket", path, "version", version, "contexts", len(st.Contexts), "upstream", st.Upstream)
 

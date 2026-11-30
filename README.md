@@ -100,8 +100,8 @@ Alternatively, download a release from
 go install github.com/vexxhost/certssh/cmd/certssh@latest
 ```
 
-Run the agent as a user service (launchd on macOS, systemd on Linux) and
-point `SSH_AUTH_SOCK` at it:
+Run the agent as a user service (launchd on macOS, systemd on Linux; see
+[Windows](#windows) below) and point `SSH_AUTH_SOCK` at it:
 
 ```sh
 certssh agent install
@@ -119,6 +119,36 @@ the Homebrew cask:
 ```sh
 certssh agent uninstall
 brew uninstall --cask certssh
+```
+
+### Windows
+
+certssh works with the OpenSSH client built into Windows (OpenSSH 8.9 or
+later, which Windows 11 23H2 and Windows Server 2025 include; install
+`Microsoft.OpenSSH.Preview` with winget on older systems). Download the
+Windows zip from the [releases](https://github.com/vexxhost/certssh/releases),
+put `certssh.exe` and `certsshw.exe` in a directory on your `PATH`, and run:
+
+```powershell
+certssh agent install
+```
+
+This starts the agent now and at every logon (from your account's `Run`
+registry key), without a console window, on the named pipe
+`\\.\pipe\certssh-%USERNAME%`, which only your account can open, and sets
+`SSH_AUTH_SOCK` to it for your account. Open a new terminal
+afterwards. Keys in the Windows OpenSSH agent (or another agent on
+`\\.\pipe\openssh-ssh-agent`, such as 1Password) stay available through
+certssh. The agent logs to `%LOCALAPPDATA%\certssh\agent.log`, and session
+tokens are encrypted for your account with DPAPI. If you set `IdentityAgent`
+in `~/.ssh/config` instead, double its backslashes, because ssh reads `\\` as
+one: `IdentityAgent \\\\.\pipe\certssh-alice`.
+
+Git for Windows ships its own ssh, which cannot reach a named pipe; point Git
+at the system one:
+
+```powershell
+git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe
 ```
 
 ### Nix

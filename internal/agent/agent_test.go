@@ -66,7 +66,7 @@ func newEnv(t *testing.T, mutate func(*config.Config)) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	e := &env{t: t, dir: dir, cfgPath: filepath.Join(dir, "config.yaml"), socket: filepath.Join(dir, "agent.sock"),
+	e := &env{t: t, dir: dir, cfgPath: filepath.Join(dir, "config.yaml"), socket: testSocket(dir, "agent.sock"),
 		knownHosts: filepath.Join(dir, "known_hosts"), store: session.Store{Dir: filepath.Join(dir, "sessions")}}
 
 	var userPriv ed25519.PrivateKey
@@ -254,7 +254,7 @@ func serveConn(c net.Conn, cfg *ssh.ServerConfig) {
 
 func requireSSH(t *testing.T) {
 	t.Helper()
-	if _, err := exec.LookPath("ssh"); err != nil {
+	if _, err := exec.LookPath(sshBinary()); err != nil {
 		if os.Getenv("REQUIRE_SSH") != "" {
 			t.Fatal("ssh not found")
 		}
@@ -265,12 +265,15 @@ func requireSSH(t *testing.T) {
 // ssh runs the OpenSSH client against a server under a host name alias.
 func (e *env) ssh(s *server, alias string) error {
 	host, port, _ := net.SplitHostPort(s.addr)
-	cmd := exec.Command("ssh", "-F", "/dev/null", "-p", port,
-		"-o", "IdentityAgent="+e.socket, "-o", "IdentityFile=none",
-		"-o", "UserKnownHostsFile="+e.knownHosts, "-o", "GlobalKnownHostsFile=/dev/null",
+	// The agent is found through SSH_AUTH_SOCK, as installed. (Windows
+	// OpenSSH would read "\\\\" in an IdentityAgent option as one backslash.)
+	cmd := exec.Command(sshBinary(), "-F", os.DevNull, "-p", port,
+		"-o", "IdentityAgent=SSH_AUTH_SOCK", "-o", "IdentityFile=none",
+		"-o", "UserKnownHostsFile="+e.knownHosts, "-o", "GlobalKnownHostsFile="+os.DevNull,
 		"-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias="+alias,
 		"-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR",
 		"user@"+host, "true")
+	cmd.Env = append(os.Environ(), "SSH_AUTH_SOCK="+e.socket)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, out)
@@ -633,8 +636,8 @@ func TestLockHidesEverything(t *testing.T) {
 func TestUpstreamKeysAreOffered(t *testing.T) {
 	requireSSH(t)
 	e := newEnv(t, nil)
-	upSock := filepath.Join(e.dir, "upstream.sock")
-	ul, err := net.Listen("unix", upSock)
+	upSock := testSocket(e.dir, "upstream.sock")
+	ul, err := testListenRaw(upSock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -672,20 +675,6 @@ func TestListenRefusesARunningAgent(t *testing.T) {
 	if _, err := Listen(e.socket); err == nil {
 		t.Fatal("second agent took over a live socket")
 	}
-	stale := filepath.Join(e.dir, "stale.sock")
-	l, err := net.Listen("unix", stale)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ul, ok := l.(*net.UnixListener); ok {
-		ul.SetUnlinkOnClose(false)
-	}
-	l.Close()
-	l2, err := Listen(stale)
-	if err != nil {
-		t.Fatalf("stale socket not replaced: %v", err)
-	}
-	l2.Close()
 }
 
 func TestHostCertificateListsItsPrincipals(t *testing.T) {

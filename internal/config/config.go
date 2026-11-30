@@ -128,12 +128,13 @@ func StateDir() string {
 	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
 		return filepath.Join(d, "certssh")
 	}
-	return filepath.Join(home(), ".local", "state", "certssh")
+	return defaultStateDir()
 }
 
-// DefaultSocket is the agent socket when none is configured.
+// DefaultSocket is the agent socket when none is configured: a socket under
+// ~/.certssh, or on Windows the per-user pipe \\.\pipe\certssh-<user>.
 func DefaultSocket() string {
-	return filepath.Join(home(), ".certssh", "agent.sock")
+	return defaultSocket()
 }
 
 // KnownHostsFile is the file the host CA line is written to.
@@ -449,7 +450,7 @@ func expand(p string) string {
 	if p == "~" {
 		return home()
 	}
-	if strings.HasPrefix(p, "~/") {
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~"+string(filepath.Separator)) {
 		return filepath.Join(home(), p[2:])
 	}
 	return p
