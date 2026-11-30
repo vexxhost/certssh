@@ -38,3 +38,19 @@ func userName() string {
 	}
 	return "user"
 }
+
+func programData() string {
+	if d := os.Getenv("ProgramData"); d != "" {
+		return d
+	}
+	return `C:\ProgramData`
+}
+
+func defaultSystemPath() string {
+	return filepath.Join(programData(), "certssh", "config.yaml")
+}
+
+// defaultSystemKnownHosts is where Windows OpenSSH reads global known hosts.
+func defaultSystemKnownHosts() string {
+	return filepath.Join(programData(), "ssh", "ssh_known_hosts")
+}

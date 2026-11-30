@@ -40,8 +40,12 @@ type Options struct {
 	// Upstream overrides the configured upstream agent; "none" disables it.
 	Upstream   string
 	KnownHosts string
-	Sessions   session.Store
-	Logger     *slog.Logger
+	// SystemKnownHosts is the machine-wide known_hosts file, read after
+	// KnownHosts; "none" disables it. Empty finds it again every minute,
+	// since an administrator may install it after the agent started.
+	SystemKnownHosts string
+	Sessions         session.Store
+	Logger           *slog.Logger
 	// Open creates backends; tests replace it.
 	Open func(name string, c *config.Context) (backend.Backend, error)
 	Now  func() time.Time
@@ -65,6 +69,10 @@ type Agent struct {
 
 	signs atomic.Int64
 	conns atomic.Uint64
+
+	sysKnownHostsMu sync.Mutex
+	sysKnownHosts   string
+	sysKnownHostsAt time.Time
 }
 
 // New loads the configuration and returns an agent ready to serve.
@@ -200,8 +208,39 @@ func (a *Agent) snapshot() (*config.Config, []*contextState, string) {
 	return a.cfg, list, a.upstream
 }
 
+// knownHostsFiles are the user's known_hosts, then the system's.
+func (a *Agent) knownHostsFiles() []string {
+	files := []string{a.knownHosts}
+	if sys := a.systemKnownHosts(); sys != "" {
+		files = append(files, sys)
+	}
+	return files
+}
+
+// systemKnownHosts is the machine-wide known_hosts file, or "" when there is
+// none an administrator controls.
+func (a *Agent) systemKnownHosts() string {
+	switch sys := a.opts.SystemKnownHosts; sys {
+	case "none":
+		return ""
+	case "":
+	default:
+		return sys
+	}
+	a.sysKnownHostsMu.Lock()
+	defer a.sysKnownHostsMu.Unlock()
+	if now := time.Now(); now.Sub(a.sysKnownHostsAt) > time.Minute {
+		a.sysKnownHosts, a.sysKnownHostsAt = config.SystemKnownHostsFile(), now
+	}
+	return a.sysKnownHosts
+}
+
 func (a *Agent) caKeysFromKnownHosts(context string) []ssh.PublicKey {
-	return knownhosts.CAKeys(a.knownHosts, context)
+	var keys []ssh.PublicKey
+	for _, f := range a.knownHostsFiles() {
+		keys = append(keys, knownhosts.CAKeys(f, context)...)
+	}
+	return keys
 }
 
 // Signs returns how many certificates the agent has requested from CAs.
@@ -307,9 +346,12 @@ func (a *Agent) resolve(hostKey ssh.PublicKey, persona string) resolution {
 	if cert, ok := key.(*ssh.Certificate); ok {
 		key = cert.Key
 	}
-	names := knownhosts.HostsFor(a.knownHosts, key)
+	var names []string
+	for _, f := range a.knownHostsFiles() {
+		names = append(names, knownhosts.HostsFor(f, key)...)
+	}
 	if len(names) == 0 {
-		return resolution{reason: certReason + ", and the key is not in " + a.knownHosts}
+		return resolution{reason: certReason + ", and the key is not in " + strings.Join(a.knownHostsFiles(), " or ")}
 	}
 	for _, cs := range contexts {
 		persona := personaFor(cs)

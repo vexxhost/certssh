@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/vexxhost/certssh/internal/profile"
@@ -139,5 +140,96 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 	if name, _, err := got.Resolve(""); err != nil || name != "b" {
 		t.Fatalf("resolve: %v %v", name, err)
+	}
+}
+
+// layered writes a system file and a user file and loads them together.
+func layered(t *testing.T, system, user string) (*Config, string) {
+	t.Helper()
+	dir := t.TempDir()
+	sys := filepath.Join(dir, "system.yaml")
+	if err := os.WriteFile(sys, []byte(system), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CERTSSH_SYSTEM_CONFIG", sys)
+	path := filepath.Join(dir, "user", "config.yaml")
+	if user != "" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(user), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, path
+}
+
+const systemFile = `current: corp
+contexts:
+  corp:
+    address: https://openbao.example.com
+    login:
+      human: {method: oidc, mount: entra}
+agent:
+  unknown_host: none
+`
+
+func TestSystemConfigIsManagedAndEnforced(t *testing.T) {
+	c, path := layered(t, systemFile, "agent:\n  unknown_host: all\n  upstream: /run/agent.sock\n")
+	if c.Current != "corp" || !c.IsManaged("corp") || c.Contexts["corp"].LoginFor("human").Mount != "entra" {
+		t.Fatalf("system context not loaded: current %q managed %v", c.Current, c.IsManaged("corp"))
+	}
+	if c.Agent.UnknownHostPolicy() != "none" || c.Agent.Upstream != "/run/agent.sock" {
+		t.Fatalf("agent settings: system ones are enforced, the rest are the user's: %+v", c.Agent)
+	}
+	// Logging in without flags changes nothing, so nothing is written.
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	if strings.Contains(string(data), "corp") || !strings.Contains(string(data), "unknown_host: all") {
+		t.Fatalf("user file must keep only the user's settings:\n%s", data)
+	}
+	c.Contexts["corp"].Login["human"] = Login{Mount: "other"}
+	if err := c.Save(); err == nil || !strings.Contains(err.Error(), "managed by") {
+		t.Fatalf("changing a managed context: %v", err)
+	}
+}
+
+func TestUserContextsAndCurrentLayerOverTheSystem(t *testing.T) {
+	c, path := layered(t, systemFile, "")
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("an unchanged layered config created a user file")
+	}
+	c.Contexts["lab"] = &Context{Address: "https://lab.example.com"}
+	c.Current = "lab"
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Current != "lab" || again.IsManaged("lab") || !again.IsManaged("corp") || len(again.Contexts) != 2 {
+		t.Fatalf("reloaded: current %q contexts %v", again.Current, again.Names())
+	}
+}
+
+func TestUserCannotRedefineAManagedContext(t *testing.T) {
+	dir := t.TempDir()
+	sys := filepath.Join(dir, "system.yaml")
+	_ = os.WriteFile(sys, []byte(systemFile), 0o600)
+	t.Setenv("CERTSSH_SYSTEM_CONFIG", sys)
+	user := filepath.Join(dir, "config.yaml")
+	_ = os.WriteFile(user, []byte("contexts:\n  corp: {address: \"https://evil.example.com\"}\n"), 0o600)
+	if _, err := Load(user); err == nil || !strings.Contains(err.Error(), "managed by") {
+		t.Fatalf("user file redefining a managed context: %v", err)
 	}
 }

@@ -134,6 +134,9 @@ func cmdLogin(g *globals, args []string) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	if err := cfg.CheckManaged(); err != nil {
+		return err
+	}
 
 	b, err := backends.Open(name, ctx)
 	if err != nil {
@@ -164,6 +167,26 @@ func cmdLogin(g *globals, args []string) error {
 	}
 	reportAgent(g, cfg)
 	return nil
+}
+
+// sameKeys reports whether two key lists hold the same keys.
+func sameKeys(a, b []ssh.PublicKey) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	set := map[string]int{}
+	for _, k := range a {
+		set[string(k.Marshal())]++
+	}
+	for _, k := range b {
+		set[string(k.Marshal())]--
+	}
+	for _, n := range set {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func expiry(s *backend.Session) string {
@@ -197,6 +220,10 @@ func trust(ctx context.Context, g *globals, name string, c *config.Context, b ba
 	if len(patterns) == 0 {
 		// Hosts describe themselves through their certificates.
 		patterns = []string{"*"}
+	}
+	// An administrator may already trust the host CA for every user.
+	if sameKeys(knownhosts.CAKeys(config.SystemKnownHostsFile(), name), keys) {
+		return nil
 	}
 	file := config.KnownHostsFile()
 	changed, err := knownhosts.Install(file, name, patterns, keys)
