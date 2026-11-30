@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -21,19 +20,26 @@ type fakeTPM struct {
 
 func (f *fakeTPM) install(t *testing.T) {
 	old := newTPMKey
-	newTPMKey = func() (crypto.Signer, func() error, error) {
+	newTPMKey = func() (tpmKey, error) {
 		if f.fail != nil {
-			return nil, nil, f.fail
+			return nil, f.fail
 		}
 		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		f.created++
-		return k, func() error { f.deleted++; return nil }, nil
+		return fakeKey{k, f}, nil
 	}
 	t.Cleanup(func() { newTPMKey = old })
 }
+
+type fakeKey struct {
+	*ecdsa.PrivateKey
+	f *fakeTPM
+}
+
+func (k fakeKey) Delete() error { k.f.deleted++; return nil }
 
 // useKeyStorage sets agent.key, which validation only allows on Windows.
 func useKeyStorage(e *env, storage string) {

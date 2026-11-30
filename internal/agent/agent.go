@@ -126,8 +126,7 @@ func (a *Agent) Reload() error {
 			old.hostCAs = nil
 			// A key kept somewhere agent.key no longer asks for is replaced,
 			// along with the certificates signed for it.
-			if want := cfg.KeyFor(c); old.key != nil && old.keyStorage != want &&
-				(want != config.KeyTPMPreferred || old.keyStorage != config.KeyTPM) {
+			if old.key != nil && !keyFits(old.keyStorage, cfg.KeyFor(c)) {
 				old.dropKeyLocked()
 				old.certs = map[string]*certEntry{}
 			}
