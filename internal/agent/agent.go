@@ -41,7 +41,8 @@ type Options struct {
 	Upstream   string
 	KnownHosts string
 	// SystemKnownHosts is the machine-wide known_hosts file, read after
-	// KnownHosts; "none" disables it.
+	// KnownHosts; "none" disables it. Empty finds it again every minute,
+	// since an administrator may install it after the agent started.
 	SystemKnownHosts string
 	Sessions         session.Store
 	Logger           *slog.Logger
@@ -68,6 +69,10 @@ type Agent struct {
 
 	signs atomic.Int64
 	conns atomic.Uint64
+
+	sysKnownHostsMu sync.Mutex
+	sysKnownHosts   string
+	sysKnownHostsAt time.Time
 }
 
 // New loads the configuration and returns an agent ready to serve.
@@ -83,9 +88,6 @@ func New(opts Options) (*Agent, error) {
 	}
 	if opts.KnownHosts == "" {
 		opts.KnownHosts = config.KnownHostsFile()
-	}
-	if opts.SystemKnownHosts == "" {
-		opts.SystemKnownHosts = config.SystemKnownHostsFile()
 	}
 	if opts.Sessions.Dir == "" {
 		opts.Sessions = session.Store{Dir: filepath.Join(config.Dir(), "sessions")}
@@ -209,10 +211,28 @@ func (a *Agent) snapshot() (*config.Config, []*contextState, string) {
 // knownHostsFiles are the user's known_hosts, then the system's.
 func (a *Agent) knownHostsFiles() []string {
 	files := []string{a.knownHosts}
-	if sys := a.opts.SystemKnownHosts; sys != "" && sys != "none" {
+	if sys := a.systemKnownHosts(); sys != "" {
 		files = append(files, sys)
 	}
 	return files
+}
+
+// systemKnownHosts is the machine-wide known_hosts file, or "" when there is
+// none an administrator controls.
+func (a *Agent) systemKnownHosts() string {
+	switch sys := a.opts.SystemKnownHosts; sys {
+	case "none":
+		return ""
+	case "":
+	default:
+		return sys
+	}
+	a.sysKnownHostsMu.Lock()
+	defer a.sysKnownHostsMu.Unlock()
+	if now := time.Now(); now.Sub(a.sysKnownHostsAt) > time.Minute {
+		a.sysKnownHosts, a.sysKnownHostsAt = config.SystemKnownHostsFile(), now
+	}
+	return a.sysKnownHosts
 }
 
 func (a *Agent) caKeysFromKnownHosts(context string) []ssh.PublicKey {

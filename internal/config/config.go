@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -42,7 +43,7 @@ type Config struct {
 	systemPath    string
 	managed       map[string]string // context name -> its YAML as loaded
 	systemCurrent string
-	systemAgent   []string // agent keys the system file sets
+	systemAgent   []int // indexes of the Agent fields the system file sets
 	userCurrent   string
 	userAgent     Agent
 }
@@ -275,23 +276,8 @@ func (c *Config) layer(sys string, check bool) error {
 	if c.Current == "" || c.Contexts[c.Current] == nil {
 		c.Current = s.Current
 	}
-	sysAgent, err := toMap(s.Agent)
-	if err != nil {
-		return err
-	}
-	if len(sysAgent) > 0 {
-		merged, err := toMap(c.Agent)
-		if err != nil {
-			return err
-		}
-		for k, v := range sysAgent {
-			merged[k] = v
-			c.systemAgent = append(c.systemAgent, k)
-		}
-		if err := fromMap(merged, &c.Agent); err != nil {
-			return err
-		}
-	}
+	c.systemAgent = setFields(s.Agent)
+	copyFields(&c.Agent, s.Agent, c.systemAgent)
 	return nil
 }
 
@@ -322,46 +308,30 @@ func (c *Config) userLayer() (*Config, error) {
 	if c.userCurrent == "" && c.Current == c.systemCurrent {
 		u.Current = ""
 	}
-	agent, err := toMap(c.Agent)
-	if err != nil {
-		return nil, err
-	}
-	mine, err := toMap(c.userAgent)
-	if err != nil {
-		return nil, err
-	}
-	for _, k := range c.systemAgent {
-		if v, ok := mine[k]; ok {
-			agent[k] = v
-		} else {
-			delete(agent, k)
-		}
-	}
-	if err := fromMap(agent, &u.Agent); err != nil {
-		return nil, err
-	}
+	// Settings the system enforces go back to what the user had.
+	u.Agent = c.Agent
+	copyFields(&u.Agent, c.userAgent, c.systemAgent)
 	return u, nil
 }
 
-func toMap(a Agent) (map[string]any, error) {
-	data, err := yaml.Marshal(a)
-	if err != nil {
-		return nil, err
+// setFields lists the Agent fields a file sets, the ones YAML would write.
+func setFields(a Agent) []int {
+	v := reflect.ValueOf(a)
+	var fields []int
+	for i := range v.NumField() {
+		if !v.Field(i).IsZero() {
+			fields = append(fields, i)
+		}
 	}
-	m := map[string]any{}
-	if err := yaml.Unmarshal(data, &m); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return fields
 }
 
-func fromMap(m map[string]any, a *Agent) error {
-	data, err := yaml.Marshal(m)
-	if err != nil {
-		return err
+// copyFields copies the listed fields from src to dst.
+func copyFields(dst *Agent, src Agent, fields []int) {
+	d, s := reflect.ValueOf(dst).Elem(), reflect.ValueOf(src)
+	for _, i := range fields {
+		d.Field(i).Set(s.Field(i))
 	}
-	*a = Agent{}
-	return yaml.Unmarshal(data, a)
 }
 
 // Path is the file this config was loaded from.
