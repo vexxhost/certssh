@@ -61,7 +61,12 @@ in both:
 - `$CertsshConfig`: the system configuration. Use the same format as
   `~/.config/certssh/config.yaml`; see "System configuration" in the
   [README](../README.md#system-configuration). With it, `certssh login`
-  needs no arguments.
+  needs no arguments. The sample also turns on `agent.login_on_demand`, so
+  the agent opens the browser itself when ssh needs a certificate and nobody
+  runs `certssh login` at all. It also sets `agent.key: tpm-preferred`,
+  which keeps the SSH key in the TPM where it cannot be copied off the
+  device. Use `tpm` once every device has a TPM 2.0, so a device without one
+  gets no certificates instead of an in-memory key.
 - `$HostCAContext`, `$HostCAPatterns`, `$HostCAKey`: your host CA. Get the
   key with `bao read -field=public_key ssh-host-signer/config/ca`. This makes
   OpenSSH accept your hosts' certificates without prompting, and lets certssh

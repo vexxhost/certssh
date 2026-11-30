@@ -39,6 +39,7 @@ type ContextStatus struct {
 	Address      string         `json:"address,omitempty"`
 	Session      *SessionStatus `json:"session,omitempty"`
 	Key          string         `json:"key,omitempty"`
+	KeyStorage   string         `json:"key_storage,omitempty"`
 	Profiles     int            `json:"profiles"`
 	Certificates []CertStatus   `json:"certificates,omitempty"`
 	Denied       []DeniedStatus `json:"denied,omitempty"`
@@ -107,6 +108,7 @@ func (a *Agent) Status() Status {
 		}
 		if cs.key != nil {
 			cst.Key = ssh.FingerprintSHA256(cs.key.PublicKey())
+			cst.KeyStorage = cs.keyStorage
 		}
 		for _, e := range cs.certs {
 			if !e.validAt(now) {

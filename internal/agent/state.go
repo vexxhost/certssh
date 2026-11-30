@@ -2,10 +2,12 @@ package agent
 
 import (
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"sort"
 	"strings"
@@ -19,7 +21,26 @@ import (
 	"github.com/vexxhost/certssh/internal/config"
 	"github.com/vexxhost/certssh/internal/profile"
 	"github.com/vexxhost/certssh/internal/session"
+	"github.com/vexxhost/certssh/internal/tpmkey"
 )
+
+// keyStorage is where the context's key goes, from agent.key and the
+// context's key setting.
+func (a *Agent) keyStorage(cs *contextState) string {
+	cfg, _, _ := a.snapshot()
+	return cfg.KeyFor(cs.cfg)
+}
+
+// Close deletes the agent's keys, removing TPM keys from the TPM. Call it
+// when the agent stops.
+func (a *Agent) Close() {
+	_, contexts, _ := a.snapshot()
+	for _, cs := range contexts {
+		cs.mu.Lock()
+		cs.dropKeyLocked()
+		cs.mu.Unlock()
+	}
+}
 
 var randReader = rand.Reader
 
@@ -71,6 +92,8 @@ type contextState struct {
 	sessionMod time.Time
 	identity   string
 	key        ssh.Signer
+	keyStorage string // config.KeyMemory or config.KeyTPM
+	tpm        tpmKey // the key, when it is in the TPM
 	certs      map[string]*certEntry
 	denied     map[string]deniedEntry
 	hostCAs    []ssh.PublicKey
@@ -127,14 +150,60 @@ func (cs *contextState) loadSessionLocked() (*backend.Session, error) {
 
 func (cs *contextState) resetLocked() {
 	cs.identity = ""
-	cs.key = nil
+	cs.dropKeyLocked()
 	cs.certs = map[string]*certEntry{}
 	cs.denied = map[string]deniedEntry{}
 }
 
-func (cs *contextState) keyLocked() (ssh.Signer, error) {
+// dropKeyLocked forgets the key, deleting it from the TPM if it is there.
+func (cs *contextState) dropKeyLocked() {
+	if cs.tpm != nil {
+		_ = cs.tpm.Delete()
+	}
+	cs.key, cs.keyStorage, cs.tpm = nil, "", nil
+}
+
+// tpmKey is a key in the TPM, which has to be deleted from it.
+type tpmKey interface {
+	crypto.Signer
+	Delete() error
+}
+
+// newTPMKey creates a TPM key; tests replace it.
+var newTPMKey = func() (tpmKey, error) {
+	k, err := tpmkey.New()
+	if err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+// keyFits reports whether a key kept in have still matches agent.key want.
+func keyFits(have, want string) bool {
+	return have == want || (want == config.KeyTPMPreferred && have == config.KeyTPM)
+}
+
+// keyLocked returns the context's key, creating it where storage says: in
+// memory, in the TPM, or in the TPM if possible (logging why not).
+func (cs *contextState) keyLocked(storage string, log *slog.Logger) (ssh.Signer, error) {
 	if cs.key != nil {
 		return cs.key, nil
+	}
+	if storage == config.KeyTPM || storage == config.KeyTPMPreferred {
+		k, err := newTPMKey()
+		if err == nil {
+			s, serr := ssh.NewSignerFromSigner(k)
+			if serr == nil {
+				cs.key, cs.keyStorage, cs.tpm = s, config.KeyTPM, k
+				return s, nil
+			}
+			_ = k.Delete()
+			err = serr
+		}
+		if storage == config.KeyTPM {
+			return nil, fmt.Errorf("creating the key in the TPM (agent.key is tpm): %w", err)
+		}
+		log.Warn("no TPM key, keeping the key in memory instead", "context", cs.name, "error", err)
 	}
 	_, priv, err := ed25519.GenerateKey(randReader)
 	if err != nil {
@@ -144,7 +213,7 @@ func (cs *contextState) keyLocked() (ssh.Signer, error) {
 	if err != nil {
 		return nil, err
 	}
-	cs.key = k
+	cs.key, cs.keyStorage = k, config.KeyMemory
 	return k, nil
 }
 
@@ -260,7 +329,7 @@ func (a *Agent) ensure(cs *contextState, principals []string, host string) (*cer
 		return nil, fmt.Errorf("%w: %s", backend.ErrDenied, d.reason)
 	}
 	identity := cs.identity
-	key, err := cs.keyLocked()
+	key, err := cs.keyLocked(a.keyStorage(cs), a.log)
 	cs.mu.Unlock()
 	if err != nil {
 		return nil, err

@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -70,7 +71,9 @@ type Context struct {
 	Profiles            Profiles `yaml:"profiles,omitempty"`
 	// HostCAPatterns limits which host names the host CA is trusted for.
 	HostCAPatterns []string `yaml:"host_ca_patterns,omitempty"`
-	Local          *Local   `yaml:"local,omitempty"`
+	// Key overrides agent.key for this context.
+	Key   string `yaml:"key,omitempty"`
+	Local *Local `yaml:"local,omitempty"`
 }
 
 // Login describes how a persona logs in.
@@ -418,12 +421,43 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("agent.unknown_host must be recent, all or none")
 	}
-	switch c.Agent.Key {
-	case "", "memory":
-	default:
-		return fmt.Errorf("agent.key %q is not supported yet (only memory)", c.Agent.Key)
+	if err := validateKey("agent.key", c.Agent.Key); err != nil {
+		return err
 	}
 	return nil
+}
+
+// Where the agent keeps a context's private key: in memory (the default),
+// in the TPM, or in the TPM when there is one and in memory otherwise.
+const (
+	KeyMemory       = "memory"
+	KeyTPM          = "tpm"
+	KeyTPMPreferred = "tpm-preferred"
+)
+
+func validateKey(field, key string) error {
+	switch key {
+	case "", KeyMemory:
+		return nil
+	case KeyTPM, KeyTPMPreferred:
+		if runtime.GOOS != "windows" {
+			return fmt.Errorf("%s %q is supported on Windows only", field, key)
+		}
+		return nil
+	}
+	return fmt.Errorf("%s %q must be memory, tpm or tpm-preferred", field, key)
+}
+
+// KeyFor returns where the agent keeps a context's key.
+func (c *Config) KeyFor(ctx *Context) string {
+	key := c.Agent.Key
+	if ctx != nil && ctx.Key != "" {
+		key = ctx.Key
+	}
+	if key == "" {
+		return KeyMemory
+	}
+	return key
 }
 
 func (ctx *Context) validate() error {
@@ -459,6 +493,9 @@ func (ctx *Context) validate() error {
 		if _, err := time.ParseDuration(ctx.TTL); err != nil {
 			return fmt.Errorf("ttl: %w", err)
 		}
+	}
+	if err := validateKey("key", ctx.Key); err != nil {
+		return err
 	}
 	for persona, l := range ctx.Login {
 		switch l.Method {
