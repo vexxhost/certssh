@@ -136,10 +136,10 @@ func (h hstring) String() string {
 	return windows.UTF16ToString(unsafe.Slice((*uint16)(buf), n)) //nolint:gosec // see above
 }
 
-// strings keeps the HSTRINGs a call needs and frees them together.
-type strings []hstring
+// hstrings keeps the HSTRINGs a call needs and frees them together.
+type hstrings []hstring
 
-func (s *strings) add(v string) (uintptr, error) {
+func (s *hstrings) add(v string) (uintptr, error) {
 	h, err := newHString(v)
 	if err != nil {
 		return 0, err
@@ -148,7 +148,7 @@ func (s *strings) add(v string) (uintptr, error) {
 	return uintptr(h), nil
 }
 
-func (s strings) free() {
+func (s hstrings) free() {
 	for _, h := range s {
 		h.free()
 	}
@@ -213,7 +213,7 @@ func Token(ctx context.Context, tenant, clientID, scope string) (string, error) 
 		return "", fmt.Errorf("RoInitialize: HRESULT %#x", uint32(r)) //nolint:gosec // HRESULT
 	}
 
-	var hs strings
+	var hs hstrings
 	defer hs.free()
 	authority := "https://login.microsoftonline.com/" + tenant
 

@@ -72,12 +72,7 @@ func (a *Agent) refreshGroups(cs *contextState, host string) bool {
 	cs.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	sess, err := cs.backend.Login(ctx, config.PersonaHuman, backend.LoginOptions{Silent: true})
-	if err == nil {
-		sess.Context = cs.name
-		err = cs.store.Save(sess)
-	}
-	if err != nil {
+	if _, err := a.newSession(ctx, cs, backend.LoginOptions{Silent: true}); err != nil {
 		a.log.Debug("logging in again for new groups failed", "context", cs.name, "error", err)
 		return false
 	}
