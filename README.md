@@ -216,6 +216,33 @@ same one `bao login` uses. For automated agents (`-as agent`), certssh uses
 OpenBao's `direct` or `device` callback modes: it prints a link for a person
 to approve and waits up to ten minutes.
 
+### Signing in with Windows
+
+On Windows devices joined to Entra ID, certssh can log in with the account
+the user signed in to Windows with, without a browser. Windows' web account
+manager issues an Entra access token from that sign-in, which is protected
+by the TPM. An OpenBao [JWT auth mount](https://openbao.org/docs/auth/jwt/)
+exchanges the token for an OpenBao token:
+
+```yaml
+login:
+  human:
+    method: wam
+    mount: entra-wam                     # a JWT auth mount for your tenant
+    tenant_id: <tenant ID>
+    client_id: <certssh public client ID>
+    scope: api://<OpenBao app ID>/certssh
+    fallback: {method: oidc, mount: entra}   # when Windows needs the user, and on other systems
+```
+
+Conditional Access is applied when Windows issues the token, so a
+non-compliant device gets no token and falls back to the browser. When the
+CA refuses a principal, certssh logs in again silently, at most every five
+minutes, so groups activated since the last login (with Entra PIM, for
+example) apply on the next connection. `certssh wam-check` shows the claims
+of the token Windows issues, without logging in, to help set up the Entra
+applications and the mount ([docs/intune.md](docs/intune.md#4-sign-in-with-windows-optional)).
+
 `certssh status` shows the agent, sessions, certificates and principals the
 CA refused. `certssh which <host>` connects to the host, reads its host key
 and shows the context and principals the agent would use, from the host

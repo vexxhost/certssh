@@ -80,7 +80,14 @@ type LoginOptions struct {
 	// OpenURL opens a URL in a browser; nil or NoBrowser only prints it.
 	OpenURL   func(string) error
 	NoBrowser bool
+	// Silent allows only logins that need nothing from the user, such as a
+	// token from the Windows web account manager; the fallback is skipped.
+	Silent bool
 }
+
+// ErrInteractionRequired means a silent login was asked for but the user
+// would have to take part.
+var ErrInteractionRequired = errors.New("logging in needs the user")
 
 // SignRequest is a request for a user certificate.
 type SignRequest struct {

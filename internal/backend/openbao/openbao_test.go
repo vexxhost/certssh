@@ -28,6 +28,7 @@ import (
 
 	"github.com/vexxhost/certssh/internal/backend"
 	"github.com/vexxhost/certssh/internal/config"
+	"github.com/vexxhost/certssh/internal/wam"
 )
 
 const rootToken = "certssh-test-root"
@@ -447,5 +448,79 @@ func TestDirectRedirect(t *testing.T) {
 		if err != nil || got != want {
 			t.Errorf("directRedirect(%q) = %q, %v; want %q", in, got, err, want)
 		}
+	}
+}
+
+func TestWindowsSignInTokenLogin(t *testing.T) {
+	address, root := startBao(t)
+	setupSSH(t, root)
+	p := newIDP(t)
+	if err := root.Sys().EnableAuthWithOptions("entra-wam", &api.EnableAuthOptions{Type: "jwt"}); err != nil {
+		t.Fatal(err)
+	}
+	write(t, root, "auth/entra-wam/config", map[string]any{
+		"oidc_discovery_url": p.srv.URL, "oidc_discovery_ca_pem": p.caPEM(),
+		"bound_issuer": p.srv.URL, "default_role": "default",
+	})
+	write(t, root, "auth/entra-wam/role/default", map[string]any{
+		"role_type": "jwt", "user_claim": "preferred_username", "bound_audiences": []string{"openbao-app"},
+		"bound_claims": map[string]any{"azp": []string{"certssh-client"}}, "token_policies": []string{"ssh-infra"},
+		"token_ttl": "1h",
+	})
+	azp := "certssh-client"
+	var silentErr error
+	old := windowsToken
+	windowsToken = func(_ context.Context, tenant, clientID, scope string) (string, error) {
+		if tenant != "tenant" || clientID != "certssh-client" || scope != "api://openbao-app/certssh" {
+			t.Errorf("asked Windows for %q %q %q", tenant, clientID, scope)
+		}
+		if silentErr != nil {
+			return "", silentErr
+		}
+		now := time.Now()
+		return p.sign(map[string]any{
+			"iss": p.srv.URL, "aud": "openbao-app", "azp": azp, "preferred_username": "alice@example.com",
+			"iat": now.Unix(), "nbf": now.Unix(), "exp": now.Add(time.Hour).Unix(),
+		}), nil
+	}
+	t.Cleanup(func() { windowsToken = old })
+
+	b, err := New("test", &config.Context{Address: address, Login: map[string]config.Login{
+		"human": {Method: "wam", Mount: "entra-wam", ClientID: "certssh-client", TenantID: "tenant",
+			Scope: "api://openbao-app/certssh", Fallback: &config.Login{Method: "token"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	sess, err := b.Login(ctx, "human", backend.LoginOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.DisplayName != "entra-wam-alice@example.com" {
+		t.Fatalf("session %+v", sess)
+	}
+	if _, err := b.Sign(ctx, sess, backend.SignRequest{PublicKey: pubKey(t), Principals: []string{"env:infra"}, Role: "human"}); err != nil {
+		t.Fatal(err)
+	}
+
+	azp = "some-other-app"
+	if _, err := b.Login(ctx, "human", backend.LoginOptions{}); err == nil {
+		t.Fatal("a token issued to another application was accepted")
+	}
+
+	silentErr = wam.ErrInteractionRequired
+	if _, err := b.Login(ctx, "human", backend.LoginOptions{Silent: true}); !errors.Is(err, backend.ErrInteractionRequired) {
+		t.Fatalf("silent login when Windows needs the user: %v", err)
+	}
+	var out strings.Builder
+	sess, err = b.Login(ctx, "human", backend.LoginOptions{Token: userToken(t, root), Out: &out})
+	if err != nil || sess.DisplayName != "token-alice" {
+		t.Fatalf("fallback login: %+v %v", sess, err)
+	}
+	if !strings.Contains(out.String(), "using the browser") {
+		t.Fatalf("the fallback was not explained:\n%s", out.String())
 	}
 }

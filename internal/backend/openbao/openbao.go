@@ -19,6 +19,7 @@ import (
 
 	"github.com/vexxhost/certssh/internal/backend"
 	"github.com/vexxhost/certssh/internal/config"
+	"github.com/vexxhost/certssh/internal/wam"
 )
 
 // Backend talks to one OpenBao or Vault server.
@@ -78,28 +79,9 @@ func (b *Backend) with(token string) (*api.Client, error) {
 
 // Login opens a session with the persona's configured method.
 func (b *Backend) Login(ctx context.Context, persona string, opts backend.LoginOptions) (*backend.Session, error) {
-	l := b.ctx.LoginFor(persona)
-	var token string
-	switch l.Method {
-	case "token":
-		token = opts.Token
-		if token == "" {
-			token = tokenFromEnvironment()
-		}
-		if token == "" {
-			return nil, errors.New("no token given (use -token, BAO_TOKEN, VAULT_TOKEN or ~/.vault-token)")
-		}
-	case "oidc":
-		secret, err := b.loginOIDC(ctx, l, opts)
-		if err != nil {
-			return nil, err
-		}
-		if secret == nil || secret.Auth == nil || secret.Auth.ClientToken == "" {
-			return nil, errors.New("login returned no token")
-		}
-		token = secret.Auth.ClientToken
-	default:
-		return nil, fmt.Errorf("unsupported login method %q", l.Method)
+	token, err := b.login(ctx, b.ctx.LoginFor(persona), opts)
+	if err != nil {
+		return nil, err
 	}
 	sess, err := b.lookup(ctx, token)
 	if err != nil {
@@ -107,6 +89,66 @@ func (b *Backend) Login(ctx context.Context, persona string, opts backend.LoginO
 	}
 	sess.Persona = persona
 	return sess, nil
+}
+
+func (b *Backend) login(ctx context.Context, l config.Login, opts backend.LoginOptions) (string, error) {
+	switch l.Method {
+	case "token":
+		if opts.Silent {
+			return "", backend.ErrInteractionRequired
+		}
+		token := opts.Token
+		if token == "" {
+			token = tokenFromEnvironment()
+		}
+		if token == "" {
+			return "", errors.New("no token given (use -token, BAO_TOKEN, VAULT_TOKEN or ~/.vault-token)")
+		}
+		return token, nil
+	case "oidc":
+		if opts.Silent {
+			return "", backend.ErrInteractionRequired
+		}
+		secret, err := b.loginOIDC(ctx, l, opts)
+		if err != nil {
+			return "", err
+		}
+		return clientToken(secret)
+	case "wam":
+		jwt, err := windowsToken(ctx, l.TenantID, l.ClientID, l.Scope)
+		if err == nil {
+			c, cerr := b.with("")
+			if cerr != nil {
+				return "", cerr
+			}
+			secret, lerr := c.Logical().WriteWithContext(ctx, "auth/"+l.Mount+"/login", map[string]any{"role": l.Role, "jwt": jwt})
+			if lerr != nil {
+				return "", fmt.Errorf("auth/%s refused the Windows sign-in token: %w", l.Mount, lerr)
+			}
+			return clientToken(secret)
+		}
+		if !errors.Is(err, wam.ErrInteractionRequired) && !errors.Is(err, wam.ErrUnsupported) {
+			return "", err
+		}
+		if opts.Silent || l.Fallback == nil {
+			return "", fmt.Errorf("%w: %w", backend.ErrInteractionRequired, err)
+		}
+		if opts.Out != nil {
+			fmt.Fprintf(opts.Out, "Windows could not sign you in silently (%v); using the browser.\n", err)
+		}
+		return b.login(ctx, *l.Fallback, opts)
+	}
+	return "", fmt.Errorf("unsupported login method %q", l.Method)
+}
+
+// windowsToken gets an Entra ID access token from Windows; tests replace it.
+var windowsToken = wam.Token
+
+func clientToken(secret *api.Secret) (string, error) {
+	if secret == nil || secret.Auth == nil || secret.Auth.ClientToken == "" {
+		return "", errors.New("login returned no token")
+	}
+	return secret.Auth.ClientToken, nil
 }
 
 func tokenFromEnvironment() string {

@@ -102,6 +102,9 @@ type contextState struct {
 
 	login       *loginAttempt // the login the agent is running, if any
 	loginFailed time.Time
+	// groupsRefreshed is when the agent last logged in again silently to
+	// pick up new group memberships.
+	groupsRefreshed time.Time
 
 	group singleflight.Group
 }

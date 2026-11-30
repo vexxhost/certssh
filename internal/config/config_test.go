@@ -236,3 +236,30 @@ func TestUserCannotRedefineAManagedContext(t *testing.T) {
 		t.Fatalf("user file redefining a managed context: %v", err)
 	}
 }
+
+func TestWAMLoginValidation(t *testing.T) {
+	wam := Login{Method: "wam", Mount: "entra-wam", ClientID: "c", TenantID: "t", Scope: "api://a/certssh",
+		Fallback: &Login{Method: "oidc", Mount: "entra"}}
+	ctx := func(persona string, l Login) *Config {
+		return &Config{Contexts: map[string]*Context{"a": {Address: "https://a.example.com", Login: map[string]Login{persona: l}}}}
+	}
+	if err := ctx(PersonaHuman, wam).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if l := ctx(PersonaHuman, wam).Contexts["a"].LoginFor(PersonaHuman); l.Fallback.Callback != "client" || l.Fallback.ListenAddress != "localhost:8250" {
+		t.Fatalf("fallback defaults: %+v", l.Fallback)
+	}
+	if err := ctx(PersonaAgent, wam).Validate(); err == nil {
+		t.Error("wam signs in as the Windows user and must not be used for agents")
+	}
+	missing := wam
+	missing.Scope = ""
+	if err := ctx(PersonaHuman, missing).Validate(); err == nil {
+		t.Error("wam without a scope must be rejected")
+	}
+	nested := wam
+	nested.Fallback = &wam
+	if err := ctx(PersonaHuman, nested).Validate(); err == nil {
+		t.Error("a wam fallback must be rejected")
+	}
+}

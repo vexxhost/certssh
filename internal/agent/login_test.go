@@ -67,3 +67,35 @@ func TestFailedLoginWaitsBeforeTheNextTry(t *testing.T) {
 		t.Fatal("did not log in once the cooldown was over")
 	}
 }
+
+func TestRefusalLogsInAgainForNewGroups(t *testing.T) {
+	e := newEnv(t, nil)
+	// The local CA ignores the login method; wam is what enables the
+	// silent login after a refusal.
+	e.agent.contexts["test"].cfg.Login = map[string]config.Login{config.PersonaHuman: {Method: "wam"}}
+	before, err := e.store.Load("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(2 * time.Minute)
+	e.agent.now = func() time.Time { return now }
+	refused := func() {
+		b, done := e.bindTo(t, e.hostCert(t, "secret-1"), false)
+		defer done()
+		if keys, _ := b.List(); len(keys) != 0 {
+			t.Fatal("the local CA refuses env:secret")
+		}
+	}
+	refused()
+	after, err := e.store.Load("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.IssuedAt.After(before.IssuedAt) {
+		t.Fatal("a refusal did not log in again")
+	}
+	refused()
+	if again, _ := e.store.Load("test"); !again.IssuedAt.Equal(after.IssuedAt) {
+		t.Fatal("logged in again right after the last time")
+	}
+}

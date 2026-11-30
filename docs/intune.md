@@ -99,6 +99,43 @@ app (the one your `entra` OIDC mount uses):
 Windows account, so compliant devices sign in without a prompt and others
 are refused.
 
+## 4. Sign in with Windows (optional)
+
+With the `wam` login method, certssh gets an Entra access token from Windows
+and never opens the browser while Conditional Access is satisfied. The
+browser login stays as the fallback.
+
+1. In the OpenBao app registration (the one the `entra` mount uses):
+   - Under **Expose an API**, set the Application ID URI
+     (`api://<OpenBao app ID>`) and add a scope named `certssh` that admins
+     consent to.
+   - In the manifest, set `requestedAccessTokenVersion` to `2`.
+   - Under **Token configuration**, make sure the groups claim includes
+     security groups. It applies to access tokens as well as ID tokens.
+2. Register a new app, `certssh`:
+   - Under **Authentication**, add a **Mobile and desktop applications**
+     platform with the redirect URI
+     `ms-appx-web://Microsoft.AAD.BrokerPlugin/<certssh app ID>`, and allow
+     public client flows.
+   - Under **API permissions**, add the OpenBao app's `certssh` scope and
+     grant admin consent. Then add the certssh app as an authorized client
+     application of that scope in the OpenBao app.
+3. In OpenBao, add a JWT auth mount (for example `entra-wam`):
+   - `oidc_discovery_url` and `bound_issuer`:
+     `https://login.microsoftonline.com/<tenant ID>/v2.0`.
+   - The role must check `bound_audiences` = the OpenBao app ID and
+     `bound_claims` = `{"azp": ["<certssh app ID>"]}`, use
+     `user_claim=preferred_username` and `groups_claim=groups`, and map
+     groups to the same policies as the `entra` mount.
+4. Switch the system configuration in the remediation to the `wam` method,
+   with `fallback: {method: oidc, mount: entra}`.
+5. Point the Conditional Access policy from step 3 at the OpenBao app as the
+   resource, so it applies to tokens from Windows as well as browser
+   sign-ins.
+
+On a device, `certssh wam-check` shows whether Windows issues a token and
+which audience, client, scopes and groups it carries, without logging in.
+
 ## Checking a device
 
 - `certssh status` shows the agent on `\\.\pipe\certssh-<user>`, marks the
