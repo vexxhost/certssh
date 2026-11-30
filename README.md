@@ -133,9 +133,10 @@ put `certssh.exe` and `certsshw.exe` in a directory on your `PATH`, and run:
 certssh agent install
 ```
 
-This registers a logon task that runs the agent without a console window on
-the named pipe `\\.\pipe\certssh-%USERNAME%`, which only your account can
-open, and sets `SSH_AUTH_SOCK` to it for your account. Open a new terminal
+This starts the agent now and at every logon (from your account's `Run`
+registry key), without a console window, on the named pipe
+`\\.\pipe\certssh-%USERNAME%`, which only your account can open, and sets
+`SSH_AUTH_SOCK` to it for your account. Open a new terminal
 afterwards. Keys in the Windows OpenSSH agent (or another agent on
 `\\.\pipe\openssh-ssh-agent`, such as 1Password) stay available through
 certssh. The agent logs to `%LOCALAPPDATA%\certssh\agent.log`, and session

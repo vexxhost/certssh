@@ -13,8 +13,8 @@ import (
 
 	"github.com/vexxhost/certssh/internal/agent"
 	"github.com/vexxhost/certssh/internal/config"
-	"github.com/vexxhost/certssh/internal/logfile"
 	"github.com/vexxhost/certssh/internal/service"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 const managedServiceArg = "-managed-service"
@@ -48,12 +48,12 @@ func cmdAgent(g *globals, args []string) error {
 	}
 	out := g.errOut
 	if *logPath != "" {
-		f, err := logfile.Open(*logPath, 10<<20)
-		if err != nil {
+		if err := os.MkdirAll(filepath.Dir(*logPath), 0o700); err != nil {
 			return fmt.Errorf("-log-file: %w", err)
 		}
-		defer f.Close()
-		out = f
+		logs := &lumberjack.Logger{Filename: *logPath, MaxSize: 10, MaxBackups: 1}
+		defer logs.Close()
+		out = logs
 	}
 	opts := &slog.HandlerOptions{Level: lvl}
 	var logger *slog.Logger

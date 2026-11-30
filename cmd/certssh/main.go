@@ -28,7 +28,7 @@ Commands:
   logout             Revoke the session and drop its certificates
   status             Show the agent, sessions and certificates
   agent              Run the agent in the foreground
-  agent install      Run the agent as a user service (launchd, systemd or a logon task)
+  agent install      Run the agent as a user service (launchd, systemd or a Windows Run key)
   agent uninstall    Remove the user service
   trust              Trust the context's host CA in ~/.ssh/known_hosts
   contexts           List contexts
