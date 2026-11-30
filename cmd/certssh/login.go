@@ -18,8 +18,8 @@ import (
 	"github.com/vexxhost/certssh/internal/backends"
 	"github.com/vexxhost/certssh/internal/browser"
 	"github.com/vexxhost/certssh/internal/config"
+	"github.com/vexxhost/certssh/internal/hostca"
 	"github.com/vexxhost/certssh/internal/knownhosts"
-	"github.com/vexxhost/certssh/internal/profile"
 	"github.com/vexxhost/certssh/internal/session"
 )
 
@@ -169,26 +169,6 @@ func cmdLogin(g *globals, args []string) error {
 	return nil
 }
 
-// sameKeys reports whether two key lists hold the same keys.
-func sameKeys(a, b []ssh.PublicKey) bool {
-	if len(a) == 0 || len(a) != len(b) {
-		return false
-	}
-	set := map[string]int{}
-	for _, k := range a {
-		set[string(k.Marshal())]++
-	}
-	for _, k := range b {
-		set[string(k.Marshal())]--
-	}
-	for _, n := range set {
-		if n != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func expiry(s *backend.Session) string {
 	if s.ExpiresAt.IsZero() {
 		return ", no expiry"
@@ -198,48 +178,16 @@ func expiry(s *backend.Session) string {
 
 // trust writes the host CA's @cert-authority line for a context.
 func trust(ctx context.Context, g *globals, name string, c *config.Context, b backend.Backend) error {
-	if c.BackendName() != "local" && c.HostCA() == "-" {
-		return nil
-	}
-	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	keys, err := b.HostCAs(tctx)
-	if err != nil {
-		return err
-	}
-	if len(keys) == 0 {
-		return nil
-	}
-	profiles, patterns, err := c.LoadProfiles()
-	if err != nil {
-		return err
-	}
-	if len(patterns) == 0 {
-		patterns = profile.KnownHostsPatterns(profiles)
-	}
-	if len(patterns) == 0 {
-		// Hosts describe themselves through their certificates.
-		patterns = []string{"*"}
-	}
-	// An administrator may already trust the host CA for every user.
-	if sameKeys(knownhosts.CAKeys(config.SystemKnownHostsFile(), name), keys) {
-		return nil
-	}
 	file := config.KnownHostsFile()
-	changed, err := knownhosts.Install(file, name, patterns, keys)
-	if err != nil {
+	keys, changed, err := hostca.Install(ctx, name, c, b, file, config.SystemKnownHostsFile())
+	if err != nil || !changed {
 		return err
 	}
-	if changed {
-		fps := ""
-		for i, k := range keys {
-			if i > 0 {
-				fps += ", "
-			}
-			fps += ssh.FingerprintSHA256(k)
-		}
-		fmt.Fprintf(g.out, "Trusting host CA %s in %s\n", fps, tilde(file))
+	fps := make([]string, len(keys))
+	for i, k := range keys {
+		fps[i] = ssh.FingerprintSHA256(k)
 	}
+	fmt.Fprintf(g.out, "Trusting host CA %s in %s\n", strings.Join(fps, ", "), tilde(file))
 	return nil
 }
 

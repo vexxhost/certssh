@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/vexxhost/certssh/internal/agent"
+	"github.com/vexxhost/certssh/internal/browser"
 	"github.com/vexxhost/certssh/internal/config"
 	"github.com/vexxhost/certssh/internal/service"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -80,6 +81,7 @@ func cmdAgent(g *globals, args []string) error {
 		Upstream:   *upstream,
 		Sessions:   g.store(),
 		Logger:     logger,
+		OpenURL:    browser.Open,
 	})
 	if err != nil {
 		return err

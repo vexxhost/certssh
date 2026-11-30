@@ -10,6 +10,10 @@ contexts:
     address: https://openbao.example.com
     login:
       human: {method: oidc, mount: entra}
+agent:
+  # Open the browser to log in when ssh needs a certificate, so nobody has
+  # to run certssh login.
+  login_on_demand: true
 '@
 # The host CA, trusted for every user: the context name, host patterns and
 # the key from `bao read -field=public_key ssh-host-signer/config/ca`.
