@@ -7,9 +7,20 @@ on:
 permissions:
   contents: write
 
+# Windows binaries and MSIs are signed with Azure Artifact Signing when the
+# AZURE_SIGNING_* repository variables are set; without them the release is
+# built unsigned.
+env:
+  AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+  AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+  AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+
 jobs:
   goreleaser:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -17,6 +28,16 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
+      - name: Log in to Azure for code signing
+        if: vars.AZURE_SIGNING_CLIENT_ID != ''
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_SIGNING_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_SIGNING_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Prepare code signing
+        if: vars.AZURE_SIGNING_CLIENT_ID != ''
+        run: ./packaging/windows/setup-signing.sh
       - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         id: tap-token
         with:
@@ -32,3 +53,56 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_GITHUB_API_TOKEN: ${{ steps.tap-token.outputs.token }}
+
+  # Builds the x64 and ARM64 MSIs from the (signed) binaries in the release,
+  # signs them and attaches them with their checksums.
+  msi:
+    needs: goreleaser
+    runs-on: windows-2025
+    permissions:
+      contents: write
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install WiX
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add --global WixToolset.Util.wixext/5.0.2
+      - name: Download the Windows archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download "$GITHUB_REF_NAME" --pattern '*_windows_*.zip' --dir dist
+      - name: Build the MSIs
+        shell: pwsh
+        run: |
+          foreach ($pair in @(@('amd64', 'x64'), @('arm64', 'arm64'))) {
+            $zip = Get-ChildItem dist -Filter "*_windows_$($pair[0]).zip" | Select-Object -First 1
+            Expand-Archive $zip.FullName -DestinationPath "dist/$($pair[0])"
+            ./packaging/windows/build-msi.ps1 -Version $env:GITHUB_REF_NAME -BinDir "dist/$($pair[0])" -Arch $pair[1] `
+              -Out "dist/certssh_$($env:GITHUB_REF_NAME.TrimStart('v'))_windows_$($pair[1]).msi"
+          }
+      - name: Log in to Azure for code signing
+        if: vars.AZURE_SIGNING_CLIENT_ID != ''
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_SIGNING_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_SIGNING_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Prepare code signing
+        if: vars.AZURE_SIGNING_CLIENT_ID != ''
+        run: ./packaging/windows/setup-signing.sh
+      # Both MSIs in one jsign call, which fetches the signing certificate
+      # once.
+      - name: Sign the MSIs
+        if: vars.AZURE_SIGNING_CLIENT_ID != ''
+        run: ./packaging/windows/sign.sh dist/*.msi
+      - name: Attach the MSIs to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist
+          sha256sum ./*.msi | sed 's# \./# #' > msi_checksums.txt
+          gh release upload "$GITHUB_REF_NAME" ./*.msi msi_checksums.txt --clobber

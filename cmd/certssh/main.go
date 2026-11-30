@@ -102,6 +102,8 @@ func run(args []string, out, errOut io.Writer) error {
 		return cmdUse(g, rest)
 	case "which":
 		return cmdWhich(g, rest)
+	case "service":
+		return cmdService(g, rest)
 	case "version", "-version", "--version":
 		fmt.Fprintln(out, "certssh", version)
 		return nil

@@ -151,6 +151,13 @@ at the system one:
 git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe
 ```
 
+To roll certssh out to a fleet, use the MSI attached to each release
+(`certssh_<version>_windows_x64.msi` and `_arm64.msi`). It installs certssh
+for every user and registers a `certssh` service that starts the agent in
+each signed-in user's session, so nobody runs `certssh agent install`.
+[docs/intune.md](docs/intune.md) covers deploying it with Intune, including
+the system configuration and host CA.
+
 ### Nix
 
 The flake provides the package, an overlay and a home-manager module that
