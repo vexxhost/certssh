@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/vexxhost/certssh/internal/agent"
 	"github.com/vexxhost/certssh/internal/browser"
@@ -109,6 +111,11 @@ func cmdAgent(g *globals, args []string) error {
 			logger.Info("deleted TPM keys left by an earlier agent", "count", n)
 		}
 	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		a.TrustManagedHostCAs(ctx)
+	}()
 	st := a.Status()
 	logger.Info("agent listening", "socket", path, "version", version, "contexts", len(st.Contexts), "upstream", st.Upstream)
 

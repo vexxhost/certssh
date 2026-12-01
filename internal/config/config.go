@@ -134,8 +134,9 @@ type Agent struct {
 	OfferUpstreamOnMatch *bool  `yaml:"offer_upstream_on_match,omitempty"`
 	Key                  string `yaml:"key,omitempty"`
 	// LoginOnDemand has the agent open the browser to log in when a host
-	// needs a certificate and there is no usable session.
-	LoginOnDemand bool `yaml:"login_on_demand,omitempty"`
+	// needs a certificate and there is no usable session. A pointer, so a
+	// system file or policy can enforce false as well as true.
+	LoginOnDemand *bool `yaml:"login_on_demand,omitempty"`
 }
 
 // Dir returns certssh's configuration directory.
@@ -232,8 +233,12 @@ func Load(path string) (*Config, error) {
 	}
 	c.path = path
 	c.userCurrent, c.userAgent = c.Current, c.Agent
-	if sys, check := systemPath(); sys != "" && sys != path {
-		if err := c.layer(sys, check); err != nil {
+	source, managed, err := managedConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	if managed != nil {
+		if err := c.layer(source, managed); err != nil {
 			return nil, err
 		}
 	}
@@ -251,26 +256,49 @@ func Load(path string) (*Config, error) {
 	return c, nil
 }
 
-// layer adds the system file's contexts as managed contexts, uses its
-// current context unless the user picked one of their own, and enforces
-// every agent setting it makes.
-func (c *Config) layer(sys string, check bool) error {
+// managedConfig returns the administrator's configuration and where it came
+// from: on Windows the certssh policy in the registry (set through the ADMX
+// templates, with Intune or Group Policy) when there is one, or else the
+// system file. A user file given as the system file is not layered on itself.
+func managedConfig(userPath string) (string, *Config, error) {
+	values, err := readPolicy()
+	if err != nil {
+		return "", nil, fmt.Errorf("reading the certssh policy: %w", err)
+	}
+	if len(values) > 0 {
+		p, err := policyConfig(values)
+		if err != nil {
+			return "", nil, fmt.Errorf("%s: %w", PolicyKey, err)
+		}
+		return PolicyKey, p, nil
+	}
+	sys, check := systemPath()
+	if sys == "" || sys == userPath {
+		return "", nil, nil
+	}
 	data, err := os.ReadFile(sys)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return "", nil, nil
 	}
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	if check {
 		if err := checkSystemFile(sys); err != nil {
-			return fmt.Errorf("refusing the system configuration: %w", err)
+			return "", nil, fmt.Errorf("refusing the system configuration: %w", err)
 		}
 	}
 	var s Config
 	if err := yaml.Unmarshal(data, &s); err != nil {
-		return fmt.Errorf("%s: %w", sys, err)
+		return "", nil, fmt.Errorf("%s: %w", sys, err)
 	}
+	return sys, &s, nil
+}
+
+// layer adds the administrator's contexts as managed contexts, uses their
+// current context unless the user picked one of their own, and enforces
+// every agent setting they make.
+func (c *Config) layer(sys string, s *Config) error {
 	c.systemPath = sys
 	c.managed = map[string]string{}
 	if c.Contexts == nil && len(s.Contexts) > 0 {
@@ -352,7 +380,8 @@ func copyFields(dst *Agent, src Agent, fields []int) {
 // Path is the file this config was loaded from.
 func (c *Config) Path() string { return c.path }
 
-// SystemFile is the system file layered under this config, if any.
+// SystemFile is where the managed configuration layered under this config
+// came from (the system file or the policy registry key), if any.
 func (c *Config) SystemFile() string { return c.systemPath }
 
 // CheckManaged reports an error when a managed context was changed, before
@@ -688,6 +717,9 @@ func (c *Config) SocketPath() string {
 func (a Agent) OfferUpstream() bool {
 	return a.OfferUpstreamOnMatch == nil || *a.OfferUpstreamOnMatch
 }
+
+// OnDemand reports whether agent.login_on_demand is on.
+func (a Agent) OnDemand() bool { return a.LoginOnDemand != nil && *a.LoginOnDemand }
 
 // UnknownHostPolicy returns agent.unknown_host, defaulting to recent.
 func (a Agent) UnknownHostPolicy() string {

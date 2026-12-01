@@ -84,7 +84,7 @@ func (a *Agent) refreshGroups(cs *contextState, host string) bool {
 // time, and reports whether a new session is ready.
 func (a *Agent) loginOnDemand(cs *contextState, host string) bool {
 	cfg, _, _ := a.snapshot()
-	if !cfg.Agent.LoginOnDemand || a.opts.OpenURL == nil {
+	if !cfg.Agent.OnDemand() || a.opts.OpenURL == nil {
 		return false
 	}
 	cs.mu.Lock()

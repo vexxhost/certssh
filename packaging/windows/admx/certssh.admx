@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Administrative templates for certssh. Import certssh.admx and
+  en-US/certssh.adml into Intune (Devices > Configuration > Import ADMX) or
+  copy them to a Group Policy central store. The settings are written under
+  HKLM\Software\Policies\VEXXHOST\certssh, which certssh reads at startup.
+  Self-contained: Intune can only import templates that reference nothing
+  outside themselves.
+-->
+<policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   revision="1.0" schemaVersion="1.0"
+                   xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="certssh" namespace="VEXXHOST.Policies.certssh" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <supportedOn>
+    <definitions>
+      <definition name="SUPPORTED_Windows11_23H2" displayName="$(string.SUPPORTED_Windows11_23H2)" />
+    </definitions>
+  </supportedOn>
+  <categories>
+    <category name="VEXXHOST" displayName="$(string.VEXXHOST)" />
+    <category name="certssh" displayName="$(string.certssh)">
+      <parentCategory ref="VEXXHOST" />
+    </category>
+  </categories>
+  <policies>
+    <policy name="CertificateAuthority" class="Machine"
+            displayName="$(string.CertificateAuthority)" explainText="$(string.CertificateAuthority_Help)"
+            presentation="$(presentation.CertificateAuthority)" key="Software\Policies\VEXXHOST\certssh">
+      <parentCategory ref="certssh" />
+      <supportedOn ref="SUPPORTED_Windows11_23H2" />
+      <elements>
+        <text id="Address" valueName="Address" required="true" />
+        <text id="Mount" valueName="Mount" />
+      </elements>
+    </policy>
+    <policy name="SignInWithWindows" class="Machine"
+            displayName="$(string.SignInWithWindows)" explainText="$(string.SignInWithWindows_Help)"
+            presentation="$(presentation.SignInWithWindows)" key="Software\Policies\VEXXHOST\certssh">
+      <parentCategory ref="certssh" />
+      <supportedOn ref="SUPPORTED_Windows11_23H2" />
+      <elements>
+        <text id="WamClientID" valueName="WamClientID" required="true" />
+        <text id="WamTenantID" valueName="WamTenantID" required="true" />
+        <text id="WamScope" valueName="WamScope" required="true" />
+        <text id="WamMount" valueName="WamMount" required="true" />
+      </elements>
+    </policy>
+    <policy name="LoginOnDemand" class="Machine"
+            displayName="$(string.LoginOnDemand)" explainText="$(string.LoginOnDemand_Help)"
+            key="Software\Policies\VEXXHOST\certssh" valueName="LoginOnDemand">
+      <parentCategory ref="certssh" />
+      <supportedOn ref="SUPPORTED_Windows11_23H2" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="KeyStorage" class="Machine"
+            displayName="$(string.KeyStorage)" explainText="$(string.KeyStorage_Help)"
+            presentation="$(presentation.KeyStorage)" key="Software\Policies\VEXXHOST\certssh">
+      <parentCategory ref="certssh" />
+      <supportedOn ref="SUPPORTED_Windows11_23H2" />
+      <elements>
+        <enum id="KeyStorage" valueName="KeyStorage" required="true">
+          <item displayName="$(string.KeyStorage_TPMPreferred)"><value><string>tpm-preferred</string></value></item>
+          <item displayName="$(string.KeyStorage_TPM)"><value><string>tpm</string></value></item>
+          <item displayName="$(string.KeyStorage_Memory)"><value><string>memory</string></value></item>
+        </enum>
+      </elements>
+    </policy>
+    <policy name="UnknownHost" class="Machine"
+            displayName="$(string.UnknownHost)" explainText="$(string.UnknownHost_Help)"
+            presentation="$(presentation.UnknownHost)" key="Software\Policies\VEXXHOST\certssh">
+      <parentCategory ref="certssh" />
+      <supportedOn ref="SUPPORTED_Windows11_23H2" />
+      <elements>
+        <enum id="UnknownHost" valueName="UnknownHost" required="true">
+          <item displayName="$(string.UnknownHost_Recent)"><value><string>recent</string></value></item>
+          <item displayName="$(string.UnknownHost_None)"><value><string>none</string></value></item>
+          <item displayName="$(string.UnknownHost_All)"><value><string>all</string></value></item>
+        </enum>
+      </elements>
+    </policy>
+  </policies>
+</policyDefinitions>

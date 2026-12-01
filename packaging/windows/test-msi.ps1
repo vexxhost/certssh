@@ -26,6 +26,8 @@ if ($svc.PathName -notlike '*\certssh\certsshw.exe" service run') { throw "servi
 # would expand %USERNAME% as SYSTEM.
 $envKey = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
 if ($null -ne $envKey.GetValue('SSH_AUTH_SOCK')) { throw 'the MSI set a machine-wide SSH_AUTH_SOCK' }
+$systemSsh = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'
+if ($envKey.GetValue('GIT_SSH') -ne $systemSsh) { throw "GIT_SSH is '$($envKey.GetValue('GIT_SSH'))', want $systemSsh" }
 
 $data = Join-Path $env:ProgramData 'certssh'
 $acl = Get-Acl $data
@@ -42,9 +44,23 @@ $contexts = & $cli contexts 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0 -or $contexts -notmatch 'corp') { throw "certssh did not load the system configuration: $contexts" }
 Remove-Item (Join-Path $data 'config.yaml')
 
+# The ADMX templates' settings, as Intune or Group Policy write them, make a
+# managed context that takes precedence over the system file.
+$policy = 'HKLM:\Software\Policies\VEXXHOST\certssh'
+New-Item -Force $policy | Out-Null
+New-ItemProperty -Path $policy -Name Address -Value 'https://policy.example.com' | Out-Null
+New-ItemProperty -Path $policy -Name Mount -Value 'entra' | Out-Null
+New-ItemProperty -Path $policy -Name LoginOnDemand -PropertyType DWord -Value 1 | Out-Null
+$status = & $cli status 2>&1 | Out-String
+if ($status -notmatch 'policy\.example\.com \(current\) \(managed by HKLM\\Software\\Policies\\VEXXHOST\\certssh\)') {
+    throw "certssh did not use the policy: $status"
+}
+Remove-Item -Recurse $policy
+
 Start-Sleep -Seconds 2
 if (-not (Select-String -Path (Join-Path $data 'launcher.log') -Pattern 'launcher started' -Quiet)) { throw 'the launcher did not log its start' }
 
 Invoke-Msiexec @('/x', $msiPath)
 if (Get-Service certssh -ErrorAction SilentlyContinue) { throw 'the service is still installed after uninstalling' }
+if ($null -ne [Environment]::GetEnvironmentVariable('GIT_SSH', 'Machine')) { throw 'GIT_SSH is still set after uninstalling' }
 Write-Host 'MSI install, configuration and uninstall checks passed'

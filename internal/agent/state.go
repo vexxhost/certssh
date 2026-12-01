@@ -19,6 +19,7 @@ import (
 
 	"github.com/vexxhost/certssh/internal/backend"
 	"github.com/vexxhost/certssh/internal/config"
+	"github.com/vexxhost/certssh/internal/hostca"
 	"github.com/vexxhost/certssh/internal/profile"
 	"github.com/vexxhost/certssh/internal/session"
 	"github.com/vexxhost/certssh/internal/tpmkey"
@@ -426,13 +427,9 @@ func (a *Agent) hostCAKeys(cs *contextState) []ssh.PublicKey {
 	cs.mu.Unlock()
 	keys := a.caKeysFromKnownHosts(cs.name)
 	if len(keys) == 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		var err error
-		keys, err = cs.backend.HostCAs(ctx)
-		if err != nil {
-			a.log.Debug("reading host CA failed", "context", cs.name, "error", err)
-		}
+		keys = a.fetchHostCAs(ctx, cs)
 	}
 	if keys == nil {
 		keys = []ssh.PublicKey{}
@@ -441,6 +438,40 @@ func (a *Agent) hostCAKeys(cs *contextState) []ssh.PublicKey {
 	cs.hostCAs, cs.hostCAsAt = keys, a.now()
 	cs.mu.Unlock()
 	return keys
+}
+
+// fetchHostCAs reads a context's host CA keys from the CA. For a context an
+// administrator manages, it also trusts them in the user's known_hosts, so
+// ssh accepts the hosts' certificates without asking: nobody runs certssh
+// login to do that on a managed machine.
+func (a *Agent) fetchHostCAs(ctx context.Context, cs *contextState) []ssh.PublicKey {
+	cfg, _, _ := a.snapshot()
+	if !cfg.IsManaged(cs.name) {
+		keys, err := cs.backend.HostCAs(ctx)
+		if err != nil {
+			a.log.Debug("reading host CA failed", "context", cs.name, "error", err)
+		}
+		return keys
+	}
+	keys, changed, err := hostca.Install(ctx, cs.name, cs.cfg, cs.backend, a.knownHosts, a.systemKnownHosts())
+	if err != nil {
+		a.log.Warn("trusting the host CA failed", "context", cs.name, "error", err)
+	} else if changed {
+		a.log.Info("trusted the host CA in known_hosts", "context", cs.name, "file", a.knownHosts)
+	}
+	return keys
+}
+
+// TrustManagedHostCAs trusts the host CA of every managed context that
+// known_hosts does not trust yet. The agent runs it when it starts, before
+// the user's first ssh.
+func (a *Agent) TrustManagedHostCAs(ctx context.Context) {
+	cfg, contexts, _ := a.snapshot()
+	for _, cs := range contexts {
+		if cfg.IsManaged(cs.name) && len(a.caKeysFromKnownHosts(cs.name)) == 0 {
+			a.fetchHostCAs(ctx, cs)
+		}
+	}
 }
 
 // cached returns valid certificates, most recently used first.
