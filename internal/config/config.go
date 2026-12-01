@@ -159,7 +159,7 @@ func StateDir() string {
 }
 
 // DefaultSocket is the agent socket when none is configured: a socket under
-// ~/.certssh, or on Windows the per-user pipe \\.\pipe\certssh-<user>.
+// ~/.certssh, or on Windows the per-user pipe \\.\pipe\certssh-<user SID>.
 func DefaultSocket() string {
 	return defaultSocket()
 }
