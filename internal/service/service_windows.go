@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -81,9 +82,14 @@ func (s *Service) stopAgent() {
 	_ = s.run("taskkill", "/F", "/IM", image, "/FI", "USERNAME eq "+user)
 }
 
-// setUserEnv sets a user environment variable unless the machine
-// already sets it (the MSI sets SSH_AUTH_SOCK for every user), then tells
-// running programs such as Explorer to reread the environment.
+// SetUserEnv sets a variable in the user's environment, unless an
+// administrator sets it for the machine, and tells running programs such as
+// Explorer to reread the environment, so terminals opened from then on see
+// it. The managed agent calls it with SSH_AUTH_SOCK: a machine-wide value
+// cannot name each user's pipe, because Windows expands %USERNAME% in a
+// machine variable as SYSTEM.
+func SetUserEnv(name, value string) error { return setUserEnv(name, value) }
+
 func setUserEnv(name, value string) error {
 	if machineHas(name) {
 		return nil
@@ -126,8 +132,10 @@ func machineHas(name string) bool {
 		return false
 	}
 	defer k.Close()
-	_, _, err = k.GetStringValue(name)
-	return err == nil
+	v, _, err := k.GetStringValue(name)
+	// certssh 0.5.0's MSI set \\.\pipe\certssh-%USERNAME% for the machine,
+	// which every user saw as certssh-SYSTEM; that one does not count.
+	return err == nil && !strings.HasPrefix(strings.ToLower(v), `\\.\pipe\certssh-`)
 }
 
 var procSendMessageTimeout = windows.NewLazySystemDLL("user32.dll").NewProc("SendMessageTimeoutW")

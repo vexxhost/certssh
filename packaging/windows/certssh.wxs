@@ -7,7 +7,9 @@
 
   Installs certssh.exe and certsshw.exe for every user, adds them to PATH,
   and registers the "certssh" service, which starts the agent in each
-  signed-in user's session. Set SET_AUTH_SOCK=0 to leave SSH_AUTH_SOCK alone.
+  signed-in user's session. The agent sets SSH_AUTH_SOCK for its user: a
+  machine-wide value cannot name each user's pipe, because Windows expands
+  %USERNAME% in machine variables as SYSTEM.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
@@ -20,7 +22,6 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of certssh is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/vexxhost/certssh" />
-    <Property Id="SET_AUTH_SOCK" Value="1" Secure="yes" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="certssh">
@@ -68,22 +69,11 @@
       </Directory>
     </StandardDirectory>
 
-    <!-- One pipe per user, matching the agent's default, so ssh, Git and
-         VS Code find the agent with no per-user configuration. -->
-    <Component Id="AuthSock" Directory="TARGETDIR" Guid="E9EE6AAD-5E95-4BC7-9E07-DCC1BFD998FC" Condition="SET_AUTH_SOCK = 1">
-      <RegistryValue Root="HKLM"
-                     Key="SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
-                     Name="SSH_AUTH_SOCK"
-                     Type="expandable"
-                     Value="\\.\pipe\certssh-%USERNAME%"
-                     KeyPath="yes" />
-    </Component>
 
     <Feature Id="Main" Title="certssh">
       <ComponentRef Id="Cli" />
       <ComponentRef Id="Launcher" />
       <ComponentRef Id="DataFolder" />
-      <ComponentRef Id="AuthSock" />
     </Feature>
   </Package>
 </Wix>

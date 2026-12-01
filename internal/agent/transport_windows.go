@@ -64,6 +64,11 @@ func dialAgent(path string, timeout time.Duration) (net.Conn, error) {
 
 func isPipe(p string) bool { return strings.HasPrefix(strings.ToLower(p), pipePrefix) }
 
+// isAgentPipe reports whether p is a certssh agent's pipe.
+func isAgentPipe(p string) bool {
+	return strings.HasPrefix(strings.ToLower(p), pipePrefix+"certssh-")
+}
+
 func samePath(a, b string) bool {
 	if isPipe(a) || isPipe(b) {
 		return strings.EqualFold(a, b)

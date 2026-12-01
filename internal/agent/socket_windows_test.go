@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/Microsoft/go-winio"
+
+	"github.com/vexxhost/certssh/internal/config"
 )
 
 func testSocket(dir, name string) string {
@@ -61,5 +63,19 @@ func TestPipeMustBeAPipe(t *testing.T) {
 func TestSameSocketComparesPipeNamesWithoutOpeningThem(t *testing.T) {
 	if !SameSocket(`\\.\pipe\certssh-Alice`, `\\.\PIPE\certssh-alice`) || SameSocket(`\\.\pipe\a`, `\\.\pipe\b`) {
 		t.Fatal("pipe names compare case-insensitively")
+	}
+}
+
+// certssh 0.5.0's MSI left SSH_AUTH_SOCK=\\.\pipe\certssh-SYSTEM for every
+// user; another certssh pipe must not become the upstream.
+func TestAnotherCertsshPipeIsNotAnUpstream(t *testing.T) {
+	a := &Agent{opts: Options{Socket: `\\.\pipe\certssh-alice`}}
+	t.Setenv("SSH_AUTH_SOCK", `\\.\pipe\certssh-SYSTEM`)
+	if got := a.resolveUpstream(&config.Config{}); got != defaultUpstream {
+		t.Fatalf("upstream %q, want the Windows agent %q", got, defaultUpstream)
+	}
+	t.Setenv("SSH_AUTH_SOCK", `\\.\pipe\1password-agent`)
+	if got := a.resolveUpstream(&config.Config{}); got != `\\.\pipe\1password-agent` {
+		t.Fatalf("upstream %q, want the agent SSH_AUTH_SOCK names", got)
 	}
 }
