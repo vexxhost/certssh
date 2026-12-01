@@ -4,9 +4,10 @@ package config
 
 import (
 	"os"
-	"os/user"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/windows"
 )
 
 func defaultStateDir() string {
@@ -16,27 +17,26 @@ func defaultStateDir() string {
 	return filepath.Join(home(), "AppData", "Local", "certssh")
 }
 
-// defaultSocket is \\.\pipe\certssh-%USERNAME%. A managed agent puts it in
+// defaultSocket is \\.\pipe\certssh-<user SID>. A managed agent puts it in
 // the user's SSH_AUTH_SOCK, so ssh and the agent agree on the pipe for every
-// user without per-user configuration.
+// user without per-user configuration. The SID keeps the name ASCII: Windows
+// OpenSSH reads SSH_AUTH_SOCK in the ANSI code page but decodes it as UTF-8,
+// so a user name such as Müller would name a pipe that does not exist.
 func defaultSocket() string {
-	return `\\.\pipe\certssh-` + userName()
+	return `\\.\pipe\certssh-` + userID()
 }
 
-func userName() string {
-	if n := os.Getenv("USERNAME"); n != "" {
-		return n
+func userID() string {
+	if u, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil {
+		return u.User.Sid.String()
 	}
-	if u, err := user.Current(); err == nil {
-		name := u.Username
-		if i := strings.LastIndexByte(name, '\\'); i >= 0 {
-			name = name[i+1:]
+	// Without a token there is no SID; keep only ASCII letters and digits.
+	return strings.Map(func(r rune) rune {
+		if r < 0x80 && (r == '-' || r == '_' || ('0' <= r && r <= '9') || ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z')) {
+			return r
 		}
-		if name != "" {
-			return name
-		}
-	}
-	return "user"
+		return -1
+	}, os.Getenv("USERNAME"))
 }
 
 // ProgramData is the machine-wide data directory, %ProgramData%.

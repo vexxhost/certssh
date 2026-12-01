@@ -11,7 +11,7 @@ Each part does one job:
   `%ProgramData%\certssh` with an admin-only ACL and registers the `certssh`
   service, which starts the agent in each signed-in user's session and
   restarts it if it exits. Each agent sets `SSH_AUTH_SOCK` to its pipe,
-  `\\.\pipe\certssh-<user>`, for its user; terminals opened after that
+  `\\.\pipe\certssh-<user SID>`, for its user; terminals opened after that
   find it. It also points Git at Windows OpenSSH.
 - **An Administrative Templates profile**, from certssh's ADMX templates,
   sets your CA's address and login mount and how the agent behaves. The
@@ -198,7 +198,7 @@ Applications > App registrations**:
 
 ## Checking a device
 
-- `certssh status` shows the agent on `\\.\pipe\certssh-<user>`, marks the
+- `certssh status` shows the agent on `\\.\pipe\certssh-<user SID>`, marks the
   context as managed, and lists the session and certificates.
 - `Get-Service certssh` shows the launcher. It logs to
   `%ProgramData%\certssh\launcher.log`.

@@ -135,14 +135,15 @@ certssh agent install
 
 This starts the agent now and at every logon (from your account's `Run`
 registry key), without a console window, on the named pipe
-`\\.\pipe\certssh-%USERNAME%`, which only your account can open, and sets
+`\\.\pipe\certssh-<your SID>`, which only your account can open, and sets
 `SSH_AUTH_SOCK` to it for your account. Open a new terminal
 afterwards. Keys in the Windows OpenSSH agent (or another agent on
 `\\.\pipe\openssh-ssh-agent`, such as 1Password) stay available through
 certssh. The agent logs to `%LOCALAPPDATA%\certssh\agent.log`, and session
 tokens are encrypted for your account with DPAPI. If you set `IdentityAgent`
 in `~/.ssh/config` instead, double its backslashes, because ssh reads `\\` as
-one: `IdentityAgent \\\\.\pipe\certssh-alice`.
+one: `IdentityAgent \\\\.\pipe\certssh-S-1-12-1-…` (`certssh status` shows
+the pipe).
 
 Git for Windows ships its own ssh, which cannot reach a named pipe; point Git
 at the system one:
