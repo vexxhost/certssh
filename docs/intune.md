@@ -28,21 +28,19 @@ Each part does one job:
 
 ## 1. Add the MSI as a Win32 app
 
-1. Download `certssh_<version>_windows_x64.msi`, and the `arm64` one if you
-   have ARM devices, from the
+1. Download `certssh_<version>_windows_x64.intunewin`, and the `arm64` one
+   if you have ARM devices, from the
    [releases](https://github.com/vexxhost/certssh/releases). Check them
-   against `msi_checksums.txt`.
-2. Package each one with the
-   [Microsoft Win32 Content Prep Tool](https://github.com/microsoft/Microsoft-Win32-Content-Prep-Tool):
-   `IntuneWinAppUtil.exe -c <folder> -s certssh_<version>_windows_x64.msi -o out`.
-3. In the Intune admin center, go to **Apps > Windows > Add > Windows app
+   against `msi_checksums.txt`. Each wraps the release's MSI, already
+   packaged with Microsoft's Win32 Content Prep Tool.
+2. In the Intune admin center, go to **Apps > Windows > Add > Windows app
    (Win32)** and upload the `.intunewin` file. Intune fills in the install
    command (`msiexec /i "certssh_<version>_windows_x64.msi" /qn`), the
    uninstall command and the detection rule (the MSI product code).
    - Install behavior: **System**.
    - Requirements: 64-bit, Windows 11 23H2. For the ARM64 package, set the
      architecture requirement to ARM64.
-4. Assign the app as **Required** to the device group that needs SSH access.
+3. Assign the app as **Required** to the device group that needs SSH access.
 
 For a new version, add it as a new app with **supersedence** on the previous
 one, set to update. The MSI stops the service, which ends the running agents,

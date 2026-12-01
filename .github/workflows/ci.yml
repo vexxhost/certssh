@@ -116,6 +116,13 @@ jobs:
         run: |
           ./packaging/windows/build-msi.ps1 -Version 0.0.1 -BinDir dist/amd64 -Arch x64 -Out dist/certssh-x64.msi
           ./packaging/windows/build-msi.ps1 -Version 0.0.1 -BinDir dist/arm64 -Arch arm64 -Out dist/certssh-arm64.msi
+      - name: Wrap the MSIs for Intune
+        shell: pwsh
+        run: |
+          foreach ($arch in 'x64', 'arm64') {
+            $pkg = ./packaging/windows/build-intunewin.ps1 -Msi "dist/certssh-$arch.msi" -OutDir dist/intunewin
+            ./packaging/windows/test-intunewin.ps1 -Path $pkg.FullName
+          }
       # Intune runs remediations with Windows PowerShell 5.1 as SYSTEM.
       - name: Check the Intune remediation scripts
         shell: pwsh
