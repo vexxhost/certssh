@@ -129,37 +129,72 @@ With the `wam` login method, certssh gets an Entra access token from Windows
 and never opens the browser while Conditional Access is satisfied. The
 browser login stays as the fallback.
 
-1. In the OpenBao app registration (the one the `entra` mount uses):
-   - Under **Expose an API**, set the Application ID URI
-     (`api://<OpenBao app ID>`) and add a scope named `certssh` that admins
-     consent to.
-   - In the manifest, set `requestedAccessTokenVersion` to `2`.
-   - Under **Token configuration**, make sure the groups claim includes
-     security groups. It applies to access tokens as well as ID tokens.
-2. Register a new app, `certssh`:
-   - Under **Authentication**, add a **Mobile and desktop applications**
-     platform with the redirect URI
-     `ms-appx-web://Microsoft.AAD.BrokerPlugin/<certssh app ID>`, and allow
-     public client flows.
-   - Under **API permissions**, add the OpenBao app's `certssh` scope and
-     grant admin consent. Then add the certssh app as an authorized client
-     application of that scope in the OpenBao app.
-3. In OpenBao, add a JWT auth mount (for example `entra-wam`):
+It takes a second app registration, `certssh`, next to the OpenBao one. The
+OpenBao app itself could act as the client, but a separate public client is
+the better route:
+
+- The OpenBao app stays confidential: every login for it still needs the
+  client secret OpenBao holds. The broker redirect below lets a login finish
+  without a secret, and on the certssh app it can only produce tokens for the
+  `certssh` scope.
+- The JWT mount accepts a token only when its authorized party (`azp`) is
+  the certssh app, which cleanly separates Windows tokens from the browser
+  login's ID tokens.
+- certssh appears on its own in the sign-in logs and can get its own
+  Conditional Access rules; disabling it turns off Windows sign-in without
+  touching browser logins.
+
+In the [Entra admin center](https://entra.microsoft.com), under **Identity >
+Applications > App registrations**:
+
+1. **The OpenBao app** (the one the `entra` mount uses):
+   - **Expose an API:** set the Application ID URI to the default
+     `api://<OpenBao app ID>`, then add a scope named `certssh`. Who can
+     consent: **Admins only**; state: **Enabled**.
+   - **Manifest:** set `"requestedAccessTokenVersion": 2` inside `"api"` (in
+     the older AAD Graph manifest, `"accessTokenAcceptedVersion": 2`).
+   - **Token configuration:** the groups claim must give **Group ID** in the
+     **Access** token, not only the ID token. Keep the group types you
+     already use; with **Groups assigned to the application**, the groups
+     that grant SSH access must be assigned to the OpenBao enterprise app.
+2. **A new app registration, `certssh`** (single tenant, no redirect URI
+   yet). Note its Application (client) ID.
+   - **Authentication > Add a platform > Mobile and desktop applications:**
+     custom redirect URI `ms-appx-web://Microsoft.AAD.BrokerPlugin/<certssh
+     app ID>`. Leave **Allow public client flows** off: the Windows broker
+     does not need it, and it keeps device-code sign-in unavailable.
+   - **API permissions > Add a permission > APIs my organization uses:**
+     the OpenBao app, delegated permission `certssh`. Then **Grant admin
+     consent**.
+3. **Back on the OpenBao app**, under **Expose an API > Authorized client
+   applications**, add the certssh app ID for the `certssh` scope.
+4. **In OpenBao**, add a JWT auth mount (for example `entra-wam`):
    - `oidc_discovery_url` and `bound_issuer`:
      `https://login.microsoftonline.com/<tenant ID>/v2.0`.
-   - The role must check `bound_audiences` = the OpenBao app ID and
-     `bound_claims` = `{"azp": ["<certssh app ID>"]}`, use
-     `user_claim=preferred_username` and `groups_claim=groups`, and map
-     groups to the same policies as the `entra` mount.
-4. Enable **Sign in with the Windows account** in the certssh profile, with
-   the certssh app ID, your tenant ID, the scope and the `entra-wam` mount.
-   The browser login from **Certificate authority** stays as the fallback.
-5. Point the Conditional Access policy from step 3 at the OpenBao app as the
-   resource, so it applies to tokens from Windows as well as browser
-   sign-ins.
+   - A role with `bound_audiences` = the OpenBao app ID,
+     `bound_claims` = `{"azp": ["<certssh app ID>"]}`,
+     `user_claim=preferred_username` and `groups_claim=groups`, and group
+     aliases mapping the same groups to the same policies as the `entra`
+     mount.
+5. **Check on a device** joined to Entra ID, without logging in:
 
-On a device, `certssh wam-check` shows whether Windows issues a token and
-which audience, client, scopes and groups it carries, without logging in.
+   ```powershell
+   certssh wam-check -tenant <tenant ID> -client <certssh app ID> -scope api://<OpenBao app ID>/certssh
+   ```
+
+   It should report that Windows issued a token silently, with the OpenBao
+   app as audience, the certssh app as client, scope `certssh`, token
+   version `2.0` and your groups. An error names the missing piece: usually
+   the scope, the admin consent or the token version.
+6. **Enable Sign in with the Windows account** in the certssh profile, with
+   the certssh app ID, the tenant ID, the scope and the JWT mount. The
+   browser login from **Certificate authority** stays as the fallback. After
+   the next sign-in, `certssh logout` followed by any `ssh` logs in through
+   Windows with no browser, and `certssh status` shows a session from the
+   JWT mount (for example `entra-wam-alice@example.com`).
+7. **Conditional Access:** point the policy from step 3 at the OpenBao app as
+   the resource, so it applies to tokens from Windows as well as browser
+   sign-ins.
 
 ## Checking a device
 
