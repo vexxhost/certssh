@@ -316,6 +316,13 @@ contexts:
       human: {method: oidc, mount: entra}
 ```
 
+On Windows, the same settings can come from certssh's ADMX templates
+(`packaging/windows/admx`, attached to each release) through Intune or Group
+Policy, which write them under `HKLM\Software\Policies\VEXXHOST\certssh`;
+they take precedence over the system file. For managed contexts the agent
+also trusts the CA's SSH host CA in the user's known_hosts by itself. See
+[docs/intune.md](docs/intune.md).
+
 certssh refuses a system file that someone other than root (on Windows,
 SYSTEM, Administrators or TrustedInstaller) owns or can change, along with
 its directory. Ordinary users may create files under `%ProgramData%`, so

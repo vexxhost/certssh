@@ -21,7 +21,7 @@ func certOffered(t *testing.T, e *env) bool {
 }
 
 func TestLoginOnDemand(t *testing.T) {
-	e := newEnv(t, func(c *config.Config) { c.Agent.LoginOnDemand = true })
+	e := newEnv(t, func(c *config.Config) { c.Agent.LoginOnDemand = ptr(true) })
 	if err := e.store.Delete("test"); err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestLoginOnDemand(t *testing.T) {
 }
 
 func TestFailedLoginWaitsBeforeTheNextTry(t *testing.T) {
-	e := newEnv(t, func(c *config.Config) { c.Agent.LoginOnDemand = true })
+	e := newEnv(t, func(c *config.Config) { c.Agent.LoginOnDemand = ptr(true) })
 	e.agent.opts.OpenURL = func(string) error { return nil }
 	now := time.Now()
 	e.agent.now = func() time.Time { return now }
@@ -99,3 +99,5 @@ func TestRefusalLogsInAgainForNewGroups(t *testing.T) {
 		t.Fatal("logged in again right after the last time")
 	}
 }
+
+func ptr[T any](v T) *T { return &v }

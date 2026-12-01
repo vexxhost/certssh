@@ -22,6 +22,8 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of certssh is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/vexxhost/certssh" />
+    <!-- SET_GIT_SSH=0 leaves Git's ssh alone. -->
+    <Property Id="SET_GIT_SSH" Value="1" Secure="yes" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="certssh">
@@ -70,10 +72,21 @@
     </StandardDirectory>
 
 
+    <!-- Git for Windows ships its own ssh, which cannot reach the agent's
+         named pipe; GIT_SSH points Git at Windows OpenSSH. -->
+    <StandardDirectory Id="System64Folder">
+      <Component Id="GitSsh" Guid="6FCC9770-29B7-409F-837A-B6EB310DD477" Condition="SET_GIT_SSH = 1">
+        <Environment Id="GitSshVariable" Name="GIT_SSH" Value="[System64Folder]OpenSSH\ssh.exe"
+                     Action="set" Part="all" System="yes" Permanent="no" />
+        <RegistryValue Root="HKLM" Key="Software\VEXXHOST\certssh" Name="GitSsh" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
     <Feature Id="Main" Title="certssh">
       <ComponentRef Id="Cli" />
       <ComponentRef Id="Launcher" />
       <ComponentRef Id="DataFolder" />
+      <ComponentRef Id="GitSsh" />
     </Feature>
   </Package>
 </Wix>

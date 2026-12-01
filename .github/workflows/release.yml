@@ -106,10 +106,15 @@ jobs:
           foreach ($msi in Get-ChildItem dist -Filter *.msi) {
             ./packaging/windows/build-intunewin.ps1 -Msi $msi.FullName -OutDir dist
           }
-      - name: Attach the MSIs and Intune packages to the release
+      # certssh.admx and en-US/certssh.adml, for Intune's ADMX import or a
+      # Group Policy central store.
+      - name: Package the administrative templates
+        shell: pwsh
+        run: Compress-Archive -Path packaging/windows/admx/* -DestinationPath "dist/certssh_$($env:GITHUB_REF_NAME.TrimStart('v'))_admx.zip"
+      - name: Attach the MSIs, Intune packages and templates to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd dist
-          sha256sum ./*.msi ./*.intunewin | sed 's# \./# #' > msi_checksums.txt
-          gh release upload "$GITHUB_REF_NAME" ./*.msi ./*.intunewin msi_checksums.txt --clobber
+          sha256sum ./*.msi ./*.intunewin ./*_admx.zip | sed 's# \./# #' > msi_checksums.txt
+          gh release upload "$GITHUB_REF_NAME" ./*.msi ./*.intunewin ./*_admx.zip msi_checksums.txt --clobber

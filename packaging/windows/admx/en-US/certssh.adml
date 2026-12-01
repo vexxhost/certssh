@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                           revision="1.0" schemaVersion="1.0"
+                           xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>certssh</displayName>
+  <description>Settings for certssh, the SSH agent that signs short-lived certificates from OpenBao or Vault.</description>
+  <resources>
+    <stringTable>
+      <string id="SUPPORTED_Windows11_23H2">Windows 11 23H2 or later, with certssh 0.6 or later</string>
+      <string id="VEXXHOST">VEXXHOST</string>
+      <string id="certssh">certssh</string>
+
+      <string id="CertificateAuthority">Certificate authority</string>
+      <string id="CertificateAuthority_Help">The OpenBao or Vault server certssh gets certificates from, and the auth mount users log in with through the browser (OIDC).
+
+When enabled, every user of the device gets this certificate authority as a managed context, named after the server's host name. Users cannot change or redefine it, and certssh login needs no arguments. The agent also trusts the server's SSH host CA in each user's known_hosts, so ssh accepts the hosts' certificates without asking.
+
+Address: the server's URL, for example https://openbao.example.com.
+Login mount: the OIDC auth mount, for example entra. Empty uses oidc.
+
+Changes apply when the user next signs in.</string>
+
+      <string id="SignInWithWindows">Sign in with the Windows account</string>
+      <string id="SignInWithWindows_Help">Log in with the account the user signed in to Windows with, without a browser, on devices joined to Microsoft Entra ID. Windows issues an Entra access token, and an OpenBao JWT auth mount exchanges it for an OpenBao token. When Windows needs the user to take part (for example because Conditional Access asks for it), certssh falls back to the browser login set in "Certificate authority".
+
+Requires "Certificate authority".
+
+Client ID: the certssh public client application in Entra ID.
+Tenant ID: the Entra ID tenant.
+Scope: the OpenBao application's scope, for example api://00000000-0000-0000-0000-000000000000/certssh.
+JWT mount: the OpenBao JWT auth mount that accepts these tokens, for example entra-wam.</string>
+
+      <string id="LoginOnDemand">Log in when a host needs a certificate</string>
+      <string id="LoginOnDemand_Help">When enabled, the agent logs in by itself (opening the browser if needed) when ssh connects to a recognized host and there is no usable session, so users never run certssh login.
+
+When disabled, users run certssh login themselves. When not configured, each user's own setting applies.</string>
+
+      <string id="KeyStorage">Where the SSH key is kept</string>
+      <string id="KeyStorage_Help">Where the agent creates the key its certificates are signed for.
+
+TPM if available: in the TPM, where the key can be used but never read or copied off the device; in memory on devices without a TPM 2.0.
+TPM only: in the TPM; devices without a TPM 2.0 get no certificates.
+Memory: in the agent's memory.
+
+TPM keys are ECDSA P-256, which OpenSSH has accepted since 5.7.</string>
+      <string id="KeyStorage_TPMPreferred">TPM if available, otherwise memory</string>
+      <string id="KeyStorage_TPM">TPM only</string>
+      <string id="KeyStorage_Memory">Memory</string>
+
+      <string id="UnknownHost">Certificates offered to unrecognized hosts</string>
+      <string id="UnknownHost_Help">What the agent offers to a host it cannot identify from its host certificate, known_hosts or a profile.
+
+Recent: the most recently used certificates (the default).
+None: no certificates.
+All: every certificate the agent holds.</string>
+      <string id="UnknownHost_Recent">Recently used certificates</string>
+      <string id="UnknownHost_None">No certificates</string>
+      <string id="UnknownHost_All">All certificates</string>
+    </stringTable>
+    <presentationTable>
+      <presentation id="CertificateAuthority">
+        <textBox refId="Address"><label>Address:</label></textBox>
+        <textBox refId="Mount"><label>Login mount:</label></textBox>
+      </presentation>
+      <presentation id="SignInWithWindows">
+        <textBox refId="WamClientID"><label>Client ID:</label></textBox>
+        <textBox refId="WamTenantID"><label>Tenant ID:</label></textBox>
+        <textBox refId="WamScope"><label>Scope:</label></textBox>
+        <textBox refId="WamMount"><label>JWT mount:</label></textBox>
+      </presentation>
+      <presentation id="KeyStorage">
+        <dropdownList refId="KeyStorage" noSort="true" defaultItem="0">Key storage:</dropdownList>
+      </presentation>
+      <presentation id="UnknownHost">
+        <dropdownList refId="UnknownHost" noSort="true" defaultItem="0">Offer:</dropdownList>
+      </presentation>
+    </presentationTable>
+  </resources>
+</policyDefinitionResources>

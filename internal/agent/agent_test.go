@@ -817,3 +817,41 @@ func TestPrincipalsExtensionOverride(t *testing.T) {
 		t.Fatalf("default extension honoured despite override: %+v", got)
 	}
 }
+
+// On a managed machine nobody runs certssh login, so the agent trusts the
+// host CA in known_hosts itself, before the first ssh.
+func TestManagedHostCAIsTrustedByTheAgent(t *testing.T) {
+	e := newEnv(t, nil)
+	hostCA := filepath.Join(e.dir, "host_ca.pub")
+	if err := os.WriteFile(hostCA, ssh.MarshalAuthorizedKey(e.hostCA.PublicKey()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The whole config becomes the administrator's; the user has none.
+	cfg, err := config.Load(e.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Contexts["test"].Local.HostCAKey = hostCA
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	system := filepath.Join(e.dir, "system.yaml")
+	if err := os.WriteFile(system, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CERTSSH_SYSTEM_CONFIG", system)
+	if err := os.WriteFile(e.cfgPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := knownhosts.Remove(e.knownHosts, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.agent.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	e.agent.TrustManagedHostCAs(t.Context())
+	if keys := knownhosts.CAKeys(e.knownHosts, "test"); len(keys) != 1 || string(keys[0].Marshal()) != string(e.hostCA.PublicKey().Marshal()) {
+		t.Fatalf("known_hosts trusts %v, want the host CA", keys)
+	}
+}

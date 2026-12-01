@@ -1,0 +1,94 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+)
+
+// PolicyKey is where the certssh ADMX templates (packaging/windows/admx)
+// store their settings. Only administrators can write under
+// HKLM\Software\Policies, so no further permission check is needed.
+const PolicyKey = `HKLM\Software\Policies\VEXXHOST\certssh`
+
+// Registry values the ADMX templates set. A string value is REG_SZ and a
+// flag REG_DWORD (0 or 1).
+const (
+	policyAddress       = "Address"
+	policyMount         = "Mount"
+	policyWAMClientID   = "WamClientID"
+	policyWAMTenantID   = "WamTenantID"
+	policyWAMScope      = "WamScope"
+	policyWAMMount      = "WamMount"
+	policyLoginOnDemand = "LoginOnDemand"
+	policyKeyStorage    = "KeyStorage"
+	policyUnknownHost   = "UnknownHost"
+)
+
+// PolicyValues lists every value certssh reads from PolicyKey.
+var PolicyValues = []string{
+	policyAddress, policyMount, policyWAMClientID, policyWAMTenantID, policyWAMScope, policyWAMMount,
+	policyLoginOnDemand, policyKeyStorage, policyUnknownHost,
+}
+
+// policyConfig turns the policy's registry values (strings, or uint64 for
+// DWORDs) into a managed configuration: one context for the CA at Address,
+// named after its host, and the agent settings the policy sets.
+func policyConfig(values map[string]any) (*Config, error) {
+	str := func(name string) (string, error) {
+		v, ok := values[name]
+		if !ok {
+			return "", nil
+		}
+		s, ok := v.(string)
+		if !ok {
+			return "", fmt.Errorf("%s must be a string (REG_SZ)", name)
+		}
+		return strings.TrimSpace(s), nil
+	}
+	c := &Config{}
+	address, err := str(policyAddress)
+	if err != nil {
+		return nil, err
+	}
+	if address != "" {
+		u, err := url.Parse(address)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return nil, fmt.Errorf("%s %q is not an http(s) URL", policyAddress, address)
+		}
+		mount, err := str(policyMount)
+		if err != nil {
+			return nil, err
+		}
+		login := Login{Method: "oidc", Mount: mount}
+		wam := map[string]string{}
+		for _, n := range []string{policyWAMClientID, policyWAMTenantID, policyWAMScope, policyWAMMount} {
+			if wam[n], err = str(n); err != nil {
+				return nil, err
+			}
+		}
+		if wam[policyWAMClientID] != "" {
+			fallback := login
+			login = Login{Method: "wam", Mount: wam[policyWAMMount], ClientID: wam[policyWAMClientID],
+				TenantID: wam[policyWAMTenantID], Scope: wam[policyWAMScope], Fallback: &fallback}
+		}
+		name := u.Hostname()
+		c.Current = name
+		c.Contexts = map[string]*Context{name: {Address: address, Login: map[string]Login{PersonaHuman: login}}}
+	}
+	if v, ok := values[policyLoginOnDemand]; ok {
+		n, ok := v.(uint64)
+		if !ok {
+			return nil, fmt.Errorf("%s must be a number (REG_DWORD)", policyLoginOnDemand)
+		}
+		on := n != 0
+		c.Agent.LoginOnDemand = &on
+	}
+	if c.Agent.Key, err = str(policyKeyStorage); err != nil {
+		return nil, err
+	}
+	if c.Agent.UnknownHost, err = str(policyUnknownHost); err != nil {
+		return nil, err
+	}
+	return c, nil
+}

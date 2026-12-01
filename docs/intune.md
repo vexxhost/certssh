@@ -12,10 +12,10 @@ Each part does one job:
   service, which starts the agent in each signed-in user's session and
   restarts it if it exits. Each agent sets `SSH_AUTH_SOCK` to its pipe,
   `\\.\pipe\certssh-<user>`, for its user; terminals opened after that
-  find it.
-- **A remediation** writes the system configuration (your CA's address and
-  login mount), trusts your host CA in the system known_hosts file, and
-  points Git at Windows OpenSSH.
+  find it. It also points Git at Windows OpenSSH.
+- **An Administrative Templates profile**, from certssh's ADMX templates,
+  sets your CA's address and login mount and how the agent behaves. The
+  agent trusts your host CA in each user's known_hosts by itself.
 - **Conditional Access** on the OpenBao app makes sure only compliant devices
   can sign in, so only they get certificates.
 
@@ -51,39 +51,64 @@ signs new certificates when it needs them.
 An `IdentityAgent` setting in `~/.ssh/config` takes precedence over
 `SSH_AUTH_SOCK` if you want ssh to use a different agent.
 
-## 2. Add the configuration remediation
+## 2. Configure certssh with the administrative templates
 
-In [`packaging/windows/intune`](../packaging/windows/intune),
-`detect.ps1` and `remediate.ps1` start with the same settings block. Edit it
-in both:
+certssh ships ADMX templates, so its settings appear in Intune as an
+ordinary Administrative Templates profile. Intune writes them under
+`HKLM\Software\Policies\VEXXHOST\certssh`, which only administrators can
+change, and certssh reads them when the user signs in. No scripts run on the
+devices.
 
-- `$CertsshConfig`: the system configuration. Use the same format as
-  `~/.config/certssh/config.yaml`; see "System configuration" in the
-  [README](../README.md#system-configuration). With it, `certssh login`
-  needs no arguments. The sample also turns on `agent.login_on_demand`, so
-  the agent opens the browser itself when ssh needs a certificate and nobody
-  runs `certssh login` at all. It also sets `agent.key: tpm-preferred`,
-  which keeps the SSH key in the TPM where it cannot be copied off the
-  device. Use `tpm` once every device has a TPM 2.0, so a device without one
-  gets no certificates instead of an in-memory key.
-- `$HostCAContext`, `$HostCAPatterns`, `$HostCAKey`: your host CA. Get the
-  key with `bao read -field=public_key ssh-host-signer/config/ca`. This makes
-  OpenSSH accept your hosts' certificates without prompting, and lets certssh
-  recognise hosts before anyone has logged in.
-- `$SystemSsh`: Windows OpenSSH, which Git is pointed at through `GIT_SSH`
-  and `core.sshCommand`.
+1. Download `certssh_<version>_admx.zip` from the
+   [releases](https://github.com/vexxhost/certssh/releases) and extract it.
+2. In the Intune admin center, go to **Devices > Configuration > Import
+   ADMX > Import**. Upload `certssh.admx` and `en-US/certssh.adml` (language
+   en-US), and wait until the import shows **Available**.
+3. Go to **Devices > Configuration > Create > New policy**, platform
+   **Windows 10 and later**, profile type **Templates > Imported
+   Administrative templates (Preview)**. Under **VEXXHOST > certssh**,
+   enable:
+   - **Certificate authority:** Address `https://openbao.example.com` and
+     your OIDC login mount (for example `entra`). Every user gets it as a
+     managed context, and the agent trusts the server's SSH host CA in each
+     user's known_hosts, so ssh accepts your hosts without asking.
+   - **Log in when a host needs a certificate:** Enabled, so the agent opens
+     the browser itself and nobody runs `certssh login`.
+   - **Where the SSH key is kept:** *TPM if available*. Switch to *TPM
+     only* once every device has a TPM 2.0.
+   - **Sign in with the Windows account:** after step 4 below.
+4. Assign the profile to the same group as the app.
 
-In the Intune admin center, go to **Devices > Scripts and remediations >
-Create**. Upload `detect.ps1` as the detection script and `remediate.ps1` as
-the remediation script. Set it to run as **System**, in **64-bit
-PowerShell**, and schedule it daily for the same group.
+The MSI also points Git at Windows OpenSSH (`GIT_SSH`), since Git for
+Windows' own ssh cannot reach the agent's named pipe. Add `SET_GIT_SSH=0` to
+the install command to leave Git alone.
+
+Settings apply the next time each user signs in. When both are present, the
+policy takes precedence over a system configuration file.
+
+### Without the templates: a remediation
+
+Where the templates are not an option, the scripts in
+[`packaging/windows/intune`](../packaging/windows/intune) write a system
+configuration file instead. Intune Remediations need a Windows Enterprise E3
+or E5 (or Microsoft 365 E3/E5) license. `detect.ps1` and `remediate.ps1`
+start with the same settings block; edit it in both:
+
+- `$CertsshConfig`: the system configuration, in the format of
+  `~/.config/certssh/config.yaml` (see "System configuration" in the
+  [README](../README.md#system-configuration)).
+- `$HostCAContext`, `$HostCAPatterns`, `$HostCAKey`: your host CA, from
+  `bao read -field=public_key ssh-host-signer/config/ca`.
+- `$SystemSsh`: Windows OpenSSH, for Git.
+
+Go to **Devices > Scripts and remediations > Create**, upload `detect.ps1`
+as the detection script and `remediate.ps1` as the remediation script, run
+it as **System** in **64-bit PowerShell**, daily, for the same group.
 
 certssh only trusts `%ProgramData%\certssh\config.yaml` and
 `%ProgramData%\ssh\ssh_known_hosts` when SYSTEM and Administrators alone can
-change them and their folders. Ordinary users can create files under
-`%ProgramData%` by default, so this check stops one user from configuring
-certssh for everyone. The MSI creates `%ProgramData%\certssh` this way, and
-the remediation creates either folder the same way if it is missing.
+change them and their folders. The MSI creates `%ProgramData%\certssh` this
+way, and the remediation creates either folder the same way if it is missing.
 
 ## 3. Require compliant devices for OpenBao
 
@@ -126,8 +151,9 @@ browser login stays as the fallback.
      `bound_claims` = `{"azp": ["<certssh app ID>"]}`, use
      `user_claim=preferred_username` and `groups_claim=groups`, and map
      groups to the same policies as the `entra` mount.
-4. Switch the system configuration in the remediation to the `wam` method,
-   with `fallback: {method: oidc, mount: entra}`.
+4. Enable **Sign in with the Windows account** in the certssh profile, with
+   the certssh app ID, your tenant ID, the scope and the `entra-wam` mount.
+   The browser login from **Certificate authority** stays as the fallback.
 5. Point the Conditional Access policy from step 3 at the OpenBao app as the
    resource, so it applies to tokens from Windows as well as browser
    sign-ins.
