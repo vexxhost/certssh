@@ -99,10 +99,17 @@ jobs:
       - name: Sign the MSIs
         if: vars.AZURE_SIGNING_CLIENT_ID != ''
         run: ./packaging/windows/sign.sh dist/*.msi
-      - name: Attach the MSIs to the release
+      # Intune admins upload these as Win32 apps without repackaging.
+      - name: Wrap the MSIs for Intune
+        shell: pwsh
+        run: |
+          foreach ($msi in Get-ChildItem dist -Filter *.msi) {
+            ./packaging/windows/build-intunewin.ps1 -Msi $msi.FullName -OutDir dist
+          }
+      - name: Attach the MSIs and Intune packages to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd dist
-          sha256sum ./*.msi | sed 's# \./# #' > msi_checksums.txt
-          gh release upload "$GITHUB_REF_NAME" ./*.msi msi_checksums.txt --clobber
+          sha256sum ./*.msi ./*.intunewin | sed 's# \./# #' > msi_checksums.txt
+          gh release upload "$GITHUB_REF_NAME" ./*.msi ./*.intunewin msi_checksums.txt --clobber
