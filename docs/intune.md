@@ -8,10 +8,11 @@ Each part does one job:
 
 - **The MSI** installs `certssh.exe` and `certsshw.exe` in
   `%ProgramFiles%\certssh` and adds that folder to `PATH`. It creates
-  `%ProgramData%\certssh` with an admin-only ACL and sets
-  `SSH_AUTH_SOCK=\\.\pipe\certssh-%USERNAME%` for every user. It also
-  registers the `certssh` service, which starts the agent in each signed-in
-  user's session and restarts it if it exits.
+  `%ProgramData%\certssh` with an admin-only ACL and registers the `certssh`
+  service, which starts the agent in each signed-in user's session and
+  restarts it if it exits. Each agent sets `SSH_AUTH_SOCK` to its pipe,
+  `\\.\pipe\certssh-<user>`, for its user; terminals opened after that
+  find it.
 - **A remediation** writes the system configuration (your CA's address and
   login mount), trusts your host CA in the system known_hosts file, and
   points Git at Windows OpenSSH.
@@ -49,8 +50,8 @@ replaces the files and starts the service again, which starts new agents.
 Users keep their session: the OpenBao token is stored on disk, and the agent
 signs new certificates when it needs them.
 
-To leave `SSH_AUTH_SOCK` alone, for example because you set `IdentityAgent`
-yourself, add `SET_AUTH_SOCK=0` to the install command.
+An `IdentityAgent` setting in `~/.ssh/config` takes precedence over
+`SSH_AUTH_SOCK` if you want ssh to use a different agent.
 
 ## 2. Add the configuration remediation
 

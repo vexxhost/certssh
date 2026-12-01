@@ -16,9 +16,9 @@ func defaultStateDir() string {
 	return filepath.Join(home(), "AppData", "Local", "certssh")
 }
 
-// defaultSocket is \\.\pipe\certssh-%USERNAME%, the same value the installer
-// sets machine-wide in SSH_AUTH_SOCK, so ssh and the agent agree on the pipe
-// for every user without per-user configuration.
+// defaultSocket is \\.\pipe\certssh-%USERNAME%. A managed agent puts it in
+// the user's SSH_AUTH_SOCK, so ssh and the agent agree on the pipe for every
+// user without per-user configuration.
 func defaultSocket() string {
 	return `\\.\pipe\certssh-` + userName()
 }

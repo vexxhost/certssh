@@ -47,6 +47,8 @@ func dialAgent(path string, timeout time.Duration) (net.Conn, error) {
 
 func isPipe(string) bool { return false }
 
+func isAgentPipe(string) bool { return false }
+
 func samePath(a, b string) bool { return filepath.Clean(a) == filepath.Clean(b) }
 
 // RemoveSocket deletes the socket file when the agent stops.

@@ -55,3 +55,19 @@ func TestRunKeyInstall(t *testing.T) {
 		t.Fatalf("Run entry left after uninstalling: %v", err)
 	}
 }
+
+func TestSetUserEnv(t *testing.T) {
+	const name = "CERTSSH_TEST_AUTH_SOCK"
+	if err := SetUserEnv(name, `\\.\pipe\certssh-test`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = clearUserEnv(name, `\\.\pipe\certssh-test`) })
+	k, err := registry.OpenKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	if v, _, err := k.GetStringValue(name); err != nil || v != `\\.\pipe\certssh-test` {
+		t.Fatalf("user variable %q (%v)", v, err)
+	}
+}

@@ -92,6 +92,13 @@ func cmdAgent(g *globals, args []string) error {
 		return err
 	}
 	defer agent.RemoveSocket(path)
+	// On Windows, programs find this user's agent through a per-user
+	// SSH_AUTH_SOCK, which only a process running as the user can set.
+	if managed && runtime.GOOS == "windows" {
+		if err := service.SetUserEnv("SSH_AUTH_SOCK", path); err != nil {
+			logger.Warn("setting SSH_AUTH_SOCK for the user failed", "error", err)
+		}
+	}
 	defer a.Close()
 	// Holding the socket means no other agent runs for this user, so TPM
 	// keys from an agent that was killed can go.

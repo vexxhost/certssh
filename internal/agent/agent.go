@@ -174,6 +174,11 @@ func (a *Agent) resolveUpstream(cfg *config.Config) string {
 	}
 	if up == "" {
 		up = os.Getenv("SSH_AUTH_SOCK")
+		// Another user's certssh pipe (or a stale value) is never an
+		// upstream: only this user's agent can open it.
+		if isAgentPipe(up) && !a.isOwnSocket(up) {
+			up = ""
+		}
 	}
 	if up == "none" {
 		return ""

@@ -22,11 +22,10 @@ if ($svc.State -ne 'Running' -or $svc.StartMode -ne 'Auto' -or $svc.StartName -n
 }
 if ($svc.PathName -notlike '*\certssh\certsshw.exe" service run') { throw "service command line: $($svc.PathName)" }
 
+# Each user's agent sets SSH_AUTH_SOCK for that user; a machine-wide value
+# would expand %USERNAME% as SYSTEM.
 $envKey = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
-$sock = $envKey.GetValue('SSH_AUTH_SOCK', $null, 'DoNotExpandEnvironmentNames')
-if ($envKey.GetValueKind('SSH_AUTH_SOCK') -ne 'ExpandString' -or $sock -ne '\\.\pipe\certssh-%USERNAME%') {
-    throw "SSH_AUTH_SOCK is $($envKey.GetValueKind('SSH_AUTH_SOCK')) '$sock'"
-}
+if ($null -ne $envKey.GetValue('SSH_AUTH_SOCK')) { throw 'the MSI set a machine-wide SSH_AUTH_SOCK' }
 
 $data = Join-Path $env:ProgramData 'certssh'
 $acl = Get-Acl $data
@@ -48,7 +47,4 @@ if (-not (Select-String -Path (Join-Path $data 'launcher.log') -Pattern 'launche
 
 Invoke-Msiexec @('/x', $msiPath)
 if (Get-Service certssh -ErrorAction SilentlyContinue) { throw 'the service is still installed after uninstalling' }
-if ($null -ne (Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').GetValue('SSH_AUTH_SOCK')) {
-    throw 'SSH_AUTH_SOCK is still set after uninstalling'
-}
 Write-Host 'MSI install, configuration and uninstall checks passed'
