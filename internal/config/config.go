@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -72,8 +73,9 @@ type Context struct {
 	// HostCAPatterns limits which host names the host CA is trusted for.
 	HostCAPatterns []string `yaml:"host_ca_patterns,omitempty"`
 	// Key overrides agent.key for this context.
-	Key   string `yaml:"key,omitempty"`
-	Local *Local `yaml:"local,omitempty"`
+	Key          string        `yaml:"key,omitempty"`
+	Local        *Local        `yaml:"local,omitempty"`
+	PersonalKeys *PersonalKeys `yaml:"personal_keys,omitempty"`
 }
 
 // Login describes how a persona logs in.
@@ -103,6 +105,17 @@ type CA struct {
 	User string `yaml:"user,omitempty"`
 	Host string `yaml:"host,omitempty"`
 }
+
+// PersonalKeys names the Transit and KV v2 mounts for human sessions.
+// The backend derives the owner from the session, never from configuration.
+type PersonalKeys struct {
+	TransitMount string `yaml:"transit_mount"`
+	IndexMount   string `yaml:"index_mount"`
+}
+
+// Mounts are relative API paths. Allow nested mounts but no empty, dot or
+// escaped segments that could change the request path.
+var mountPath = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$`)
 
 // Profiles says where a context's site profile comes from.
 type Profiles struct {
@@ -509,11 +522,22 @@ func (ctx *Context) validate() error {
 			return fmt.Errorf("address %q must be an http(s) URL", ctx.Address)
 		}
 	case "local":
+		if ctx.PersonalKeys != nil {
+			return errors.New("personal_keys requires the openbao or vault backend")
+		}
 		if ctx.Local == nil || ctx.Local.UserCAKey == "" {
 			return errors.New("local.user_ca_key is required for the local backend")
 		}
 	default:
 		return fmt.Errorf("unknown backend %q", ctx.Backend)
+	}
+	if keys := ctx.PersonalKeys; keys != nil {
+		if !mountPath.MatchString(keys.TransitMount) {
+			return errors.New("personal_keys.transit_mount must be a relative mount path, for example ssh-keys")
+		}
+		if !mountPath.MatchString(keys.IndexMount) {
+			return errors.New("personal_keys.index_mount must be a relative mount path, for example secret")
+		}
 	}
 	switch ctx.Principals {
 	case "", "one", "many":

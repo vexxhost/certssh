@@ -157,6 +157,10 @@ jobs:
       - run: ./test/e2e.sh
         env:
           BAO_BIN: /usr/bin/bao
+      - name: Personal keys with two separate OpenBao identities
+        run: python3 test/personal.py --backend openbao
+        env:
+          BAO_BIN: /usr/bin/bao
 
   nix:
     runs-on: ubuntu-latest

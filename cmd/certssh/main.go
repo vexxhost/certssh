@@ -26,7 +26,8 @@ Usage:
 Commands:
   login [address]    Log in to a CA (creates the context on first use)
   logout             Revoke the session and drop its certificates
-  status             Show the agent, sessions and certificates
+  status             Show the agent, sessions, certificates and personal keys
+  keys <command>     Manage personal Transit keys in the current context
   agent              Run the agent in the foreground
   agent install      Run the agent as a user service (launchd, systemd or a Windows Run key)
   agent uninstall    Remove the user service
@@ -86,6 +87,8 @@ func run(args []string, out, errOut io.Writer) error {
 		return cmdLogout(g, rest)
 	case "status":
 		return cmdStatus(g, rest)
+	case "keys":
+		return cmdKeys(g, rest)
 	case "agent":
 		if len(rest) > 0 && rest[0] == "install" {
 			return cmdAgentInstall(g, rest[1:])

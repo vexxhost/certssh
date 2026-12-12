@@ -31,6 +31,7 @@ type conn struct {
 
 	mu      sync.Mutex
 	binds   []Bind
+	offered *personalSet
 	up      agent.ExtendedAgent
 	upConn  net.Conn
 	upTried bool
@@ -106,15 +107,13 @@ func (c *conn) List() ([]*agent.Key, error) {
 	target, bound, forwarded := c.state()
 	certsAllowed := !forwarded || cfg.Agent.AllowForwarded
 
-	others, err := c.otherKeys()
-	if err != nil {
-		return nil, err
-	}
-
 	if !bound {
 		// ssh-add -l, or a client without session-bind: show everything we hold.
 		c.a.log.Debug("key list requested without a session-bind (ssh-add, or ssh older than 8.9)", "conn", c.id)
-		keys := others
+		keys, err := c.otherKeys()
+		if err != nil {
+			return nil, err
+		}
 		if certsAllowed {
 			for _, cs := range contexts {
 				for _, e := range cs.cached(c.a.now()) {
@@ -138,6 +137,10 @@ func (c *conn) List() ([]*agent.Key, error) {
 		case err == nil:
 			keys := []*agent.Key{certKey(e)}
 			if cfg.Agent.OfferUpstream() {
+				others, err := c.otherKeys()
+				if err != nil {
+					return nil, err
+				}
 				keys = append(keys, others...)
 			}
 			return keys, nil
@@ -148,10 +151,13 @@ func (c *conn) List() ([]*agent.Key, error) {
 		default:
 			res.cs.warn(c.a, "signing failed", "host", host, "error", err)
 		}
-		return others, nil
+		return c.otherKeys()
 	}
 
-	keys := others
+	keys, err := c.otherKeys()
+	if err != nil {
+		return nil, err
+	}
 	if !certsAllowed {
 		return keys, nil
 	}
@@ -177,7 +183,7 @@ func (c *conn) List() ([]*agent.Key, error) {
 	return keys, nil
 }
 
-// otherKeys are the keys added with ssh-add followed by the upstream agent's.
+// otherKeys offers personal keys first, then added and upstream identities.
 func (c *conn) otherKeys() ([]*agent.Key, error) {
 	keys, err := c.a.keyring.List()
 	if err != nil {
@@ -190,7 +196,7 @@ func (c *conn) otherKeys() ([]*agent.Key, error) {
 			c.a.log.Debug("listing upstream keys failed", "error", err)
 		}
 	}
-	return keys, nil
+	return c.withPersonal(keys), nil
 }
 
 func hostLabel(names []string, key ssh.PublicKey) string {
@@ -249,6 +255,9 @@ func (c *conn) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signatu
 			return nil, errors.New("refusing to sign for a forwarded connection")
 		}
 		return e.signer.Sign(rand.Reader, data)
+	}
+	if set, k := c.offeredKey(blob); k != nil {
+		return c.signPersonal(set, *k, data, flags)
 	}
 	if c.hasAdded(blob) {
 		return c.a.keyring.SignWithFlags(key, data, flags)
@@ -323,6 +332,11 @@ func (c *conn) Lock(passphrase []byte) error {
 		return err
 	}
 	c.a.locked = true
+	if cs := c.a.personalContext(); cs != nil {
+		cs.mu.Lock()
+		cs.personal = nil
+		cs.mu.Unlock()
+	}
 	return nil
 }
 

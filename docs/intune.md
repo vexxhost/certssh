@@ -77,6 +77,8 @@ devices.
    - **Where the SSH key is kept:** *TPM if available*. Switch to *TPM
      only* once every device has a TPM 2.0.
    - **Sign in with the Windows account:** after step 4 below.
+   - **Personal SSH keys:** optional. Leave unconfigured unless you have
+     prepared the backend and identities in step 5.
 4. Assign the profile to the same group as the app.
 
 The MSI also points Git at Windows OpenSSH (`GIT_SSH`), since Git for
@@ -195,6 +197,84 @@ Applications > App registrations**:
 7. **Conditional Access:** point the policy from step 3 at the OpenBao app as
    the resource, so it applies to tokens from Windows as well as browser
    sign-ins.
+
+## 5. Personal SSH keys (optional)
+
+Use this for direct SSH connections to servers that accept ordinary public
+keys. Each user gets their own keys through their human session in the
+active context. The agent offers them after certificates and before upstream
+keys, including to hosts without a profile. The agent won't use personal
+keys to sign Git commits or through a forwarded agent. Git over SSH works
+with Windows OpenSSH 8.9 or later.
+
+Before enabling the policy:
+
+1. On the OpenBao or Vault server in **Certificate authority**, enable a
+   Transit mount (for example `ssh-keys`) and a KV v2 mount (`secret`). Adapt
+   [the example policy](../examples/personal.hcl) to those paths. Grant it
+   only to human logins. Each user needs access to their own index and
+   Transit keys, with no permission to list other users' keys. Keep these
+   permissions off unattended agent roles.
+2. If using Windows sign-in, link each person's WAM JWT and browser OIDC
+   **entity aliases** to the same backend entity before enrolling keys.
+   Matching groups or usernames alone do not do this: the mounts have
+   different accessors. Verify that `auth/token/lookup-self` returns the
+   same nonempty `entity_id` for both login methods for that person, and a
+   different ID for each other person. Otherwise switching login methods
+   can switch key collections.
+3. In the profile from step 2, enable **Personal SSH keys**. Enter `ssh-keys`
+   for **Transit mount** and `secret` for **KV v2 index mount**, or your own
+   mount paths without leading or trailing slashes. These are the `REG_SZ`
+   values `PersonalTransitMount` and `PersonalIndexMount` under the existing
+   policy key. Do not include `/data`, an entity ID, key material or tokens.
+   **Where the SSH key is kept** still applies to certificate keys only.
+
+For deployments using the system file instead, set `personal_keys` inside
+the context. A deployment without an SSH CA can disable host CA trust there:
+
+```yaml
+current: openbao.example.com
+contexts:
+  openbao.example.com:
+    address: https://openbao.example.com
+    login: {human: {mount: entra}}
+    ca: {host: '-'}
+    personal_keys: {transit_mount: ssh-keys, index_mount: secret}
+```
+
+### Pilot with two Windows users
+
+Assign the app and profile to one test device. After policy sync, sign in
+as Alice and open a new PowerShell window. Check `certssh status` for the
+managed current context and Alice's pipe. Enroll a test key:
+
+```powershell
+certssh login
+certssh keys generate pilot
+certssh keys list
+certssh keys public pilot
+ssh-add -l
+ssh-add -L
+```
+
+1. Match the fingerprint and public key in both listings. Authorize only
+   that public key on a test account without other login methods. Verify and
+   trust the server's host key in both users' profiles first, then connect
+   with `ssh -o BatchMode=yes alice@test.example.com` and confirm success.
+2. Switch users to Bob on the same device. Verify `certssh status` shows a
+   different pipe. After `certssh login`, neither `certssh keys list` nor
+   `ssh-add -l` should show Alice's key. Repeat the enrollment with the same
+   name `pilot`: Bob must get a different fingerprint. The same SSH command
+   must fail for Bob. Switch back and confirm Alice still sees only her own
+   pilot key.
+3. With WAM enabled, run `certssh logout` and verify Alice can reconnect
+   directly when silent login is allowed. If interaction is required, run
+   `certssh login` explicitly. Verify browser fallback returns the same
+   fingerprint. Personal keys alone never trigger a browser prompt on SSH.
+4. Run `certssh keys remove pilot` and check `ssh-add -l` again. Removal
+   hides the key from the index; **it is not revocation**. Run
+   `certssh keys add pilot` to restore it. Remove the key from the test account
+   to revoke its access there.
 
 ## Checking a device
 

@@ -23,12 +23,15 @@ const (
 	policyLoginOnDemand = "LoginOnDemand"
 	policyKeyStorage    = "KeyStorage"
 	policyUnknownHost   = "UnknownHost"
+	policyTransitMount  = "PersonalTransitMount"
+	policyIndexMount    = "PersonalIndexMount"
 )
 
 // PolicyValues lists every value certssh reads from PolicyKey.
 var PolicyValues = []string{
 	policyAddress, policyMount, policyWAMClientID, policyWAMTenantID, policyWAMScope, policyWAMMount,
 	policyLoginOnDemand, policyKeyStorage, policyUnknownHost,
+	policyTransitMount, policyIndexMount,
 }
 
 // policyConfig turns the policy's registry values (strings, or uint64 for
@@ -75,6 +78,20 @@ func policyConfig(values map[string]any) (*Config, error) {
 		name := u.Hostname()
 		c.Current = name
 		c.Contexts = map[string]*Context{name: {Address: address, Login: map[string]Login{PersonaHuman: login}}}
+	}
+	transit, err := str(policyTransitMount)
+	if err != nil {
+		return nil, err
+	}
+	index, err := str(policyIndexMount)
+	if err != nil {
+		return nil, err
+	}
+	if transit != "" || index != "" {
+		if address == "" || transit == "" || index == "" {
+			return nil, fmt.Errorf("personal keys require %s, %s and %s", policyAddress, policyTransitMount, policyIndexMount)
+		}
+		c.Contexts[c.Current].PersonalKeys = &PersonalKeys{TransitMount: transit, IndexMount: index}
 	}
 	if v, ok := values[policyLoginOnDemand]; ok {
 		n, ok := v.(uint64)

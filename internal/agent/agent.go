@@ -123,6 +123,7 @@ func (a *Agent) Reload() error {
 		if old := a.contexts[name]; old != nil && sameContext(old.cfg, c) {
 			old.mu.Lock()
 			old.sessionMod = time.Time{}
+			old.personal = nil
 			old.hostCAs = nil
 			// A key kept somewhere agent.key no longer asks for is replaced,
 			// along with the certificates signed for it.
@@ -147,6 +148,7 @@ func (a *Agent) Reload() error {
 	for name, old := range a.contexts {
 		if next[name] != old {
 			old.mu.Lock()
+			old.personal = nil
 			old.dropKeyLocked()
 			old.mu.Unlock()
 		}

@@ -69,9 +69,9 @@ For hosts whose certificates do not carry the list, or that have no host
 certificate, a profile file maps host names to principals (see
 [Configuration](#configuration)). When a certificate carries a list, it wins.
 
-The private key is generated in memory at login and never written to disk;
-certificates live as long as the CA allows. Logging in again replaces the
-key, and `certssh logout` revokes the token and drops everything.
+By default, certssh generates the certificate's private key in memory at
+login. Certificates live as long as the CA allows. Logging in again replaces
+the key, and `certssh logout` revokes the token and drops the session.
 
 ## Your own keys keep working
 
@@ -84,6 +84,24 @@ for them upstream.
 On a host it recognises, certssh offers the certificate first and your other
 keys after it; set `agent.offer_upstream_on_match: false` to offer
 certificates only. Hosts it does not recognise see your own keys first.
+
+### Personal keys in OpenBao or Vault
+
+For hosts that accept ordinary SSH public keys, you can generate a key in
+Transit or import one from 1Password or a file. Enable `personal_keys` in
+your current context, then use your usual human login. No SSH CA is required.
+
+```sh
+certssh login
+certssh keys generate work
+certssh keys public work    # register this public key with the host or service
+ssh user@host.example.com
+```
+
+The agent offers these keys automatically for direct OpenSSH 8.9+ connections.
+Transit signs each login; the private key stays there across logouts. See
+[Personal keys](docs/personal-keys.md) for setup, import, key selection and
+revocation.
 
 ## Install
 
@@ -395,7 +413,7 @@ To revoke certificates before they expire, see
 
 ## Security
 
-- The private key exists only in the agent's memory. On Windows,
+- The certificate's private key exists only in the agent's memory. On Windows,
   `agent.key: tpm` creates it in the TPM instead (ECDSA P-256, which TPMs
   implement and OpenSSH has accepted since 5.7), where it can be used but not
   read or copied off the device; `tpm-preferred` falls back to memory on

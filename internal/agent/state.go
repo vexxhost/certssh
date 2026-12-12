@@ -106,6 +106,9 @@ type contextState struct {
 	// groupsRefreshed is when the agent last logged in again silently to
 	// pick up new group memberships.
 	groupsRefreshed time.Time
+	personal        *personalSet
+	personalRefresh singleflight.Group
+	personalLoginAt time.Time
 
 	group singleflight.Group
 }
@@ -144,6 +147,9 @@ func (cs *contextState) loadSessionLocked() (*backend.Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cs.session == nil || cs.session.Token != sess.Token || cs.session.Persona != sess.Persona {
+		cs.personal = nil
+	}
 	cs.session, cs.sessionMod = sess, mod
 	if id := sess.Identity(); id != cs.identity {
 		cs.resetLocked()
@@ -153,6 +159,7 @@ func (cs *contextState) loadSessionLocked() (*backend.Session, error) {
 }
 
 func (cs *contextState) resetLocked() {
+	cs.personal = nil
 	cs.identity = ""
 	cs.dropKeyLocked()
 	cs.certs = map[string]*certEntry{}
