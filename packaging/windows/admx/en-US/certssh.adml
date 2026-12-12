@@ -34,10 +34,11 @@ JWT mount: the OpenBao JWT auth mount that accepts these tokens, for example ent
       <string id="PersonalKeys">Personal SSH keys</string>
       <string id="PersonalKeys_Help">Offer each signed-in user's own SSH keys for direct SSH connections while the managed context is active. Requires the server configured in "Certificate authority". Leave unconfigured to keep personal keys off in that context.
 
-Transit mount: where OpenBao or Vault signs with the user's keys, for example ssh-keys.
-KV v2 index mount: where the user's list of keys is stored, for example secret.
+Transit mount: where OpenBao or Vault signs with the user's keys, for example ssh-keys-v2.
+KV v2 index mount: where the user's list of keys is stored, for example certssh-index-v2.
+Owner field (optional, certssh 0.8 or later): the name of a token metadata field, for example oid. Leave blank to use the entity ID. In that case Windows and browser logins must map to the same entity to share keys.
 
-Enter only mount paths. The server identifies the owner from the human login. Windows and browser logins for the same user must map to the same entity. Never enter private keys or tokens here.</string>
+When using an owner field, dedicate new mounts to one tenant. Configure both Windows and browser logins to use the same verified, immutable lowercase UUID claim as the alias name and map it to this metadata field. Missing metadata prevents access to personal keys. Never enter a user's ID, private key or token here.</string>
 
       <string id="LoginOnDemand">Log in when a host needs a certificate</string>
       <string id="LoginOnDemand_Help">When enabled, the agent logs in by itself (opening the browser if needed) when ssh connects to a recognized host and there is no usable session, so users never run certssh login.
@@ -80,6 +81,7 @@ All: every certificate the agent holds.</string>
       <presentation id="PersonalKeys">
         <textBox refId="PersonalTransitMount"><label>Transit mount:</label></textBox>
         <textBox refId="PersonalIndexMount"><label>KV v2 index mount:</label></textBox>
+        <textBox refId="PersonalOwnerField"><label>Owner field (optional):</label></textBox>
       </presentation>
       <presentation id="KeyStorage">
         <dropdownList refId="KeyStorage" noSort="true" defaultItem="0">Key storage:</dropdownList>

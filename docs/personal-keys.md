@@ -6,7 +6,7 @@ person can use it. Each signature needs a live connection to the backend.
 
 ## Enable personal keys
 
-After an administrator [sets up the mounts and policy](#backend-setup),
+After an administrator [sets up claim ownership](key-ownership.md),
 [install the agent](../README.md#install) and add `personal_keys` to your
 current context in `~/.config/certssh/config.yaml`. It is off by default.
 Here is a complete example without an SSH CA:
@@ -18,16 +18,21 @@ contexts:
     backend: openbao                # or vault
     address: https://openbao.example.com
     login:
-      human: {method: oidc, mount: oidc}
+      human: {method: oidc, mount: entra, role: keys}
     ca: {host: "-"}                 # omit this line if you use a host CA
     personal_keys:
-      transit_mount: ssh-keys
-      index_mount: secret
+      transit_mount: ssh-keys-v2
+      index_mount: certssh-index-v2
+      owner: {source: token_metadata, field: oid}
 ```
 
-Run `certssh login`. Only the current context's human session can manage or
-use personal keys. `certssh use` switches contexts; `certssh login -as agent`
-does not get personal keys.
+Run `certssh login` and complete sign-in in your local browser. Check
+`certssh keys owner`: it prints `owner: <uuid>` from the live token.
+`field` names the mapped metadata field; you never supply a user's ID.
+Only the current context's human session can manage personal keys.
+`certssh use` switches contexts. An agent login cannot use
+`personal_keys`; [delegated keys](delegated-keys.md) require a separate
+grant and `delegated_keys` configuration.
 
 ## Generate or import a key
 
@@ -105,38 +110,15 @@ after verifying the key's fingerprint with your administrator.
 
 ## Backend setup
 
-Use a dedicated Transit mount and a KV v2 mount. For new mounts, run these
-commands from the repository root (substitute `vault` for `bao` on Vault):
+Use the [administrator guide](key-ownership.md) for the mounts and policies.
+With its example paths:
 
-```sh
-bao secrets enable -path=ssh-keys transit
-bao secrets enable -path=secret kv-v2
-bao policy write certssh-personal examples/personal.hcl
-```
-
-Adapt the mount names in the [example policy](../examples/personal.hcl) and
-client configuration together. Attach the policy only to human auth roles.
-Keep unattended roles separate and check that no other policies grant them
-access to these paths. certssh reads `entity_id` from
-`auth/token/lookup-self`; a token without an entity
-cannot use personal keys. Link each person's WAM and OIDC aliases to the
-same backend entity **before** enrolment. Matching email addresses alone
-do not make two entities share keys.
-
-- `secret/data/certssh/users/<entity_id>` holds one private KV v2 index,
+- `certssh-index-v2/data/certssh/users/<uuid>` holds one private KV v2 index,
   e.g. `{"version":1,"keys":["work","personal"]}`. It stores up to 64 names,
   never private key material. No `LIST` access is needed.
-- `ssh-keys/keys/<entity_id>-<name>` holds the owner's Transit key. certssh
+- `ssh-keys-v2/keys/<uuid>-<name>` holds the owner's Transit key. certssh
   rejects derived keys, exportable keys and keys that allow plaintext
   backups. There is no private key download in certssh.
-
-The example limits access to each owner's prefix. Its trailing `*` allows
-users to choose names but also matches nested paths such as `/rotate` and
-`/import_version`, subject to the parameter rules. For tighter control, use
-exact paths for each approved name, e.g. `ssh-keys/keys/{{identity.entity.id}}-work`
-and `ssh-keys/sign/{{identity.entity.id}}-work`. Grant `update` on the key's
-exact `/import` path and read access to `ssh-keys/wrapping_key` only if you
-allow import. Keep the parameter restrictions and omit the wildcard grants.
 
 The SSH restrictions apply to the local agent. A token with Transit sign
 permission can call the API directly to sign arbitrary data, even for a
@@ -147,3 +129,24 @@ tokens and prevent fresh grants. Remove the public key from every server and
 service that trusts it, especially if copies exist outside Transit. An
 administrator can permanently destroy a key by setting `deletion_allowed`
 on its Transit `/config` endpoint and deleting the key in OpenBao or Vault.
+
+## Migrate from entity IDs
+
+Existing v0.7 human setups can keep their mounts and [entity policy](../examples/personal.hcl).
+Omitting `owner` or setting `owner: {source: entity_id}` uses the token's
+backend entity ID. In this mode human logins need the same entity to share
+keys, and delegation is unavailable.
+
+Switching owner source changes the key paths. It doesn't move keys or rename
+the index. Never mix entity IDs and provider UUIDs in the same mounts.
+
+1. Upgrade clients and running agents to v0.8.0 or later. Keep the old
+   context available while setting up a new context with fresh mounts and
+   [claim policies](key-ownership.md).
+2. Log in as a human in the new context. Reimport from a trusted original
+   if available. For a key generated in Transit without an external copy,
+   generate a replacement and register its public key alongside the old one.
+   Copying the KV index alone cannot transfer a private key.
+3. Verify owner IDs, fingerprints and real SSH access with each login
+   method. Retire superseded public keys, revoke old tokens and remove old
+   permissions once all clients have switched.

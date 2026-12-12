@@ -63,11 +63,15 @@ func TestPersonalKeys(t *testing.T) {
 	c, file := layered(t, "", `
 contexts:
   old: {address: https://bao.example.com}
+  legacy:
+    address: https://bao.example.com
+    personal_keys: {transit_mount: ssh-keys, index_mount: secret}
   personal:
     backend: vault
     address: https://vault.example.com
     ca: {host: '-'}
-    personal_keys: {transit_mount: team/ssh-keys, index_mount: secret}
+    personal_keys: {transit_mount: team/ssh-keys, index_mount: secret, owner: {source: token_metadata, field: oid}}
+    delegated_keys: {transit_mount: team/other, index_mount: ssh/index, owner: {source: token_metadata, field: user_ID2}}
 `)
 	c.Current = "personal"
 	if err := c.Save(); err != nil {
@@ -78,26 +82,80 @@ contexts:
 		t.Fatal(err)
 	}
 	ctx := c.Contexts[c.Current]
-	want := PersonalKeys{TransitMount: "team/ssh-keys", IndexMount: "secret"}
+	if legacy := c.Contexts["legacy"].PersonalKeys; legacy == nil || legacy.Owner != (KeyOwner{}) {
+		t.Fatalf("unexpected legacy settings: %+v", legacy)
+	}
+	want := PersonalKeys{TransitMount: "team/ssh-keys", IndexMount: "secret", Owner: KeyOwner{Source: OwnerTokenMetadata, Field: "oid"}}
 	if ctx.HostCA() != "-" || ctx.PersonalKeys == nil || *ctx.PersonalKeys != want || c.Contexts["old"].PersonalKeys != nil {
 		t.Fatalf("unexpected personal key settings: %+v", ctx.PersonalKeys)
+	}
+	delegated := PersonalKeys{TransitMount: "team/other", IndexMount: "ssh/index", Owner: KeyOwner{Source: OwnerTokenMetadata, Field: "user_ID2"}}
+	if got := ctx.KeysFor(PersonaAgent); got == nil || *got != delegated {
+		t.Fatalf("unexpected delegated key settings: %+v", got)
+	}
+	if ctx.KeysFor(PersonaHuman) != ctx.PersonalKeys || ctx.KeysFor("unknown") != nil {
+		t.Fatal("wrong persona mounts")
+	}
+	if (&Context{PersonalKeys: &want}).KeysFor(PersonaAgent) != nil || (&Context{DelegatedKeys: &delegated}).KeysFor(PersonaHuman) != nil {
+		t.Fatal("mounts must not carry over between personas")
+	}
+}
+
+func TestKeyOwner(t *testing.T) {
+	keys := &PersonalKeys{TransitMount: "ssh-keys", IndexMount: "secret"}
+	ctx := &Context{Address: "https://bao.example.com"}
+	for _, owner := range []KeyOwner{{}, {Source: OwnerEntityID}} {
+		keys.Owner = owner
+		ctx.PersonalKeys, ctx.DelegatedKeys = keys, nil
+		if err := ctx.validate(); err != nil {
+			t.Fatal(err)
+		}
+		ctx.PersonalKeys, ctx.DelegatedKeys = nil, keys
+		if err := ctx.validate(); err == nil || !strings.Contains(err.Error(), "delegated_keys.owner.source") {
+			t.Errorf("delegated keys with owner %+v: %v", owner, err)
+		}
+	}
+	bad := []KeyOwner{{Source: "unknown"}, {Field: "oid"}, {Source: OwnerEntityID, Field: "oid"}}
+	for _, field := range []string{"", " oid", "oid\n", "9id", "../oid", "a.b", "user-id", "öid"} {
+		bad = append(bad, KeyOwner{Source: OwnerTokenMetadata, Field: field})
+	}
+	for _, owner := range bad {
+		keys.Owner = owner
+		ctx.PersonalKeys, ctx.DelegatedKeys = keys, nil
+		if err := ctx.validate(); err == nil || !strings.Contains(err.Error(), "personal_keys.owner") {
+			t.Errorf("personal keys with owner %+v: %v", owner, err)
+		}
+		ctx.PersonalKeys, ctx.DelegatedKeys = nil, keys
+		if err := ctx.validate(); err == nil || !strings.Contains(err.Error(), "delegated_keys.owner") {
+			t.Errorf("delegated keys with owner %+v: %v", owner, err)
+		}
 	}
 }
 
 func TestInvalidPersonalKeys(t *testing.T) {
 	ctx := &Context{Address: "https://bao.example.com"}
 	for _, mount := range []string{"", " ", "/root", "team/", "a//b", "..", "team/../other", "%2e%2e", "a?x", `team\keys`} {
-		for _, keys := range []PersonalKeys{{mount, "secret"}, {"ssh-keys", mount}} {
-			ctx.PersonalKeys = &keys
+		for _, keys := range []PersonalKeys{{TransitMount: mount, IndexMount: "secret"}, {TransitMount: "ssh-keys", IndexMount: mount}} {
+			keys.Owner = KeyOwner{Source: OwnerTokenMetadata, Field: "oid"}
+			ctx.PersonalKeys, ctx.DelegatedKeys = &keys, nil
 			if err := ctx.validate(); err == nil {
 				t.Errorf("accepted %+v", keys)
+			}
+			ctx.PersonalKeys, ctx.DelegatedKeys = nil, &keys
+			if err := ctx.validate(); err == nil {
+				t.Errorf("accepted delegated %+v", keys)
 			}
 		}
 	}
 	ctx.Backend, ctx.Local = "local", &Local{UserCAKey: "ca"}
-	ctx.PersonalKeys = &PersonalKeys{TransitMount: "ssh-keys", IndexMount: "secret"}
+	ctx.PersonalKeys, ctx.DelegatedKeys = &PersonalKeys{TransitMount: "ssh-keys", IndexMount: "secret"}, nil
 	if err := ctx.validate(); err == nil {
 		t.Fatal("accepted personal keys on the local backend")
+	}
+	ctx.PersonalKeys, ctx.DelegatedKeys = nil, ctx.PersonalKeys
+	ctx.DelegatedKeys.Owner = KeyOwner{Source: OwnerTokenMetadata, Field: "oid"}
+	if err := ctx.validate(); err == nil {
+		t.Fatal("accepted delegated keys on the local backend")
 	}
 }
 

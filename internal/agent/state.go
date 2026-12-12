@@ -140,11 +140,14 @@ func (cs *contextState) loadSessionLocked() (*backend.Session, error) {
 		cs.session, cs.sessionMod = nil, time.Time{}
 		return nil, session.ErrNoSession
 	}
-	if cs.session != nil && mod.Equal(cs.sessionMod) {
+	// A delegated login can replace the token without changing the file's
+	// timestamp on coarse filesystems. Recheck it even for a cached offer.
+	if cs.cfg.DelegatedKeys == nil && cs.session != nil && mod.Equal(cs.sessionMod) {
 		return cs.session, nil
 	}
 	sess, err := cs.store.Load(cs.name)
 	if err != nil {
+		cs.personal = nil
 		return nil, err
 	}
 	if cs.session == nil || cs.session.Token != sess.Token || cs.session.Persona != sess.Persona {
@@ -368,13 +371,35 @@ func (a *Agent) ensure(cs *contextState, principals []string, host string) (*cer
 	return e, nil
 }
 
+// A delegated login requires fresh approval even if the token is renewable.
+func (cs *contextState) needsRenewal(sess *backend.Session, now time.Time) bool {
+	return (sess.Persona != config.PersonaAgent || cs.cfg.DelegatedKeys == nil) && sess.NeedsRenewal(now)
+}
+
+// saveRenewal returns the session to use, or nil if a login, logout or
+// cache invalidation superseded the request while renewal was in flight.
+func (cs *contextState) saveRenewal(sess, renewed *backend.Session, pending *personalSet) *backend.Session {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	current, err := cs.loadSessionLocked()
+	if err != nil || current.Identity() != sess.Identity() || current.Persona != sess.Persona || current.Token != sess.Token ||
+		(pending != nil && cs.personal != pending) {
+		return nil
+	}
+	if err := cs.store.Save(renewed); err != nil {
+		return sess
+	}
+	return renewed
+}
+
 func (a *Agent) sign(cs *contextState, sess *backend.Session, key ssh.Signer, identity string, principals []string, host string) (*certEntry, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), signTimeout)
 	defer cancel()
-	if sess.NeedsRenewal(a.now()) {
+	if cs.needsRenewal(sess, a.now()) {
 		if renewed, err := cs.backend.Renew(ctx, sess); err == nil {
-			if err := cs.store.Save(renewed); err == nil {
-				sess = renewed
+			sess = cs.saveRenewal(sess, renewed, nil)
+			if sess == nil {
+				return nil, errors.New("session changed during renewal")
 			}
 		} else if errors.Is(err, backend.ErrSessionExpired) {
 			return nil, err

@@ -72,6 +72,41 @@ func TestPolicyPersonalKeys(t *testing.T) {
 	}
 }
 
+func TestPolicyPersonalOwnerField(t *testing.T) {
+	values := map[string]any{
+		policyAddress: "https://openbao.example.com", policyTransitMount: "ssh-keys-v2",
+		policyIndexMount: "certssh-index-v2", policyOwnerField: " oid ",
+	}
+	p, err := policyConfig(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c Config
+	if err := c.layer(PolicyKey, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := c.Contexts[c.Current]
+	want := KeyOwner{Source: OwnerTokenMetadata, Field: "oid"}
+	if ctx.PersonalKeys == nil || ctx.PersonalKeys.Owner != want || ctx.DelegatedKeys != nil {
+		t.Fatalf("unexpected managed keys: %+v, delegated: %+v", ctx.PersonalKeys, ctx.DelegatedKeys)
+	}
+	ctx.PersonalKeys.Owner = KeyOwner{}
+	if err := c.CheckManaged(); err == nil {
+		t.Fatal("accepted changed managed owner")
+	}
+	values[policyOwnerField] = "invalid/field"
+	p, err = policyConfig(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "personal_keys.owner.field") {
+		t.Errorf("invalid policy owner field: %v", err)
+	}
+}
+
 func TestPolicyRejectsBadValues(t *testing.T) {
 	for _, values := range []map[string]any{
 		{policyAddress: "openbao.example.com"},
@@ -82,6 +117,8 @@ func TestPolicyRejectsBadValues(t *testing.T) {
 		{policyAddress: "https://x", policyIndexMount: "secret"},
 		{policyAddress: "https://x", policyTransitMount: uint64(1), policyIndexMount: "secret"},
 		{policyAddress: "https://x", policyTransitMount: "ssh-keys", policyIndexMount: uint64(1)},
+		{policyAddress: "https://x", policyOwnerField: "oid"},
+		{policyAddress: "https://x", policyTransitMount: "ssh-keys", policyIndexMount: "secret", policyOwnerField: uint64(1)},
 	} {
 		if _, err := policyConfig(values); err == nil {
 			t.Errorf("accepted %v", values)

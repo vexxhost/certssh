@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Disposable personal key integration test. From the repository root, run
+"""Disposable personal and delegated key integration test. From the repository root, run
 BAO_BIN=bao VAULT_BIN=vault python3 test/personal.py
-Requires Go, Python 3, OpenSSH >=8.9 (including sshd) and the server binaries.
+Requires Go, Python 3, OpenSSL, OpenSSH >=8.9 (including sshd) and the server binaries.
 Pass --backend openbao or --backend vault to test just one server.
 """
 
 import argparse
+import base64
 import json
 import os
 import secrets
@@ -14,6 +15,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import uuid
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -40,6 +42,57 @@ def ready(check):
     raise RuntimeError('service did not start')
 
 
+def setup_claims(api, root, work):
+    # Simulate one tenant with a disposable signing key. No discovery endpoint
+    # or shared entity is needed: each mount creates its own alias and entity.
+    issuer = 'https://issuer.example.test/tenant'
+    key = work / 'issuer.pem'
+    subprocess.run(['openssl', 'genpkey', '-algorithm', 'RSA', '-out', key],
+                   check=True, stderr=subprocess.DEVNULL)
+    public = subprocess.check_output(['openssl', 'pkey', '-in', key, '-pubout'], text=True)
+    api(root, 'PUT', 'sys/mounts/ssh-keys-v2', {'type': 'transit'})
+    api(root, 'PUT', 'sys/mounts/certssh-index-v2', {'type': 'kv', 'options': {'version': '2'}})
+    policies = {'humans': 'personal-claims', 'agents': 'certssh-delegated'}
+    for mount, policy in policies.items():
+        api(root, 'PUT', 'sys/auth/' + mount, {'type': 'jwt'})
+        accessor = api(root, 'GET', 'sys/auth')['data'][mount + '/']['accessor']
+        acl = (ROOT / 'examples' / (policy.removeprefix('certssh-') + '.hcl')).read_text()
+        api(root, 'PUT', 'sys/policies/acl/' + policy, {'policy': acl.replace('ACCESSOR', accessor)})
+        api(root, 'PUT', f'auth/{mount}/config', {
+            'jwt_validation_pubkeys': [public], 'jwt_supported_algs': ['RS256'], 'bound_issuer': issuer,
+        })
+        api(root, 'PUT', f'auth/{mount}/role/keys', {
+            'role_type': 'jwt', 'bound_audiences': [mount], 'user_claim': 'oid',
+            'claim_mappings': {'oid': 'oid'}, 'token_policies': [policy], 'token_no_default_policy': True,
+            'token_ttl': '30m', 'token_max_ttl': '30m', 'token_explicit_max_ttl': '30m',
+        })
+
+    def encode(data):
+        return base64.urlsafe_b64encode(data).rstrip(b'=')
+
+    def assertion(mount, oid, iss):
+        claims = {'iss': iss, 'aud': mount, 'oid': oid, 'exp': int(time.time()) + 60}
+        payload = encode(b'{"alg":"RS256"}') + b'.' + encode(json.dumps(claims).encode())
+        signature = subprocess.check_output(['openssl', 'dgst', '-sha256', '-sign', key], input=payload)
+        return {'role': 'keys', 'jwt': (payload + b'.' + encode(signature)).decode()}
+
+    # Even a correctly signed assertion for another tenant must fail.
+    for mount in policies:
+        foreign = assertion(mount, str(uuid.uuid4()), 'https://issuer.example.test/other')
+        api('', 'POST', f'auth/{mount}/login', foreign, deny=True)
+
+    def issue(mount, oid):
+        auth = api('', 'POST', f'auth/{mount}/login', assertion(mount, oid, issuer))['auth']
+        token = auth['client_token']
+        info = api(token, 'GET', 'auth/token/lookup-self')['data']
+        assert info['meta']['oid'] == oid and info['entity_id'] and info['entity_id'] != oid
+        assert info['policies'] == [policies[mount]] and not info.get('identity_policies')
+        assert 0 < info['ttl'] <= 1800 and info['explicit_max_ttl'] == 1800
+        return token, info['entity_id']
+
+    return issue
+
+
 def exercise(backend, binary, certssh, work, stack):
     print(f'== {backend}', flush=True)
     env = dict(PATH=os.environ['PATH'], HOME=str(work), CERTSSH_SYSTEM_CONFIG='',
@@ -63,7 +116,8 @@ def exercise(backend, binary, certssh, work, stack):
             with http.open(req, timeout=10) as res:
                 result = json.loads(res.read() or '{}')
         except HTTPError as err:
-            if deny and err.code == 403:
+            # JWT login rejects invalid assertions with 400; ACLs must return 403.
+            if deny and err.code == (403 if token else 400):
                 return
             raise RuntimeError(f'{method} {path}: {err.code}: {err.read()}') from err
         if deny:
@@ -104,10 +158,18 @@ contexts:
     address: http://{addr}
     ca: {{host: '-'}}
     personal_keys: {{transit_mount: ssh-keys, index_mount: secret}}
+  claims:
+    backend: {backend}
+    address: http://{addr}
+    ca: {{host: '-'}}
+    personal_keys:
+      transit_mount: ssh-keys-v2
+      index_mount: certssh-index-v2
+      owner: {{source: token_metadata, field: oid}}
 ''')
 
-    def login(token):
-        result = subprocess.run([certssh, 'login', '-method', 'token'], env=dict(env, BAO_TOKEN=token),
+    def login(token, *args):
+        result = subprocess.run([certssh, 'login', '-method', 'token', *args], env=dict(env, BAO_TOKEN=token),
                                 capture_output=True, text=True)
         if result.returncode:
             raise RuntimeError(result.stderr)
@@ -120,6 +182,7 @@ contexts:
         return ' '.join(Path(str(path) + '.pub').read_text().split()[:2])
 
     login(alice)
+    assert keys('owner').strip() == f'owner: {a}'
     with tempfile.TemporaryDirectory(dir=work) as src:
         private = Path(src) / 'existing'
         public = keygen(private)
@@ -157,21 +220,31 @@ contexts:
     login(alice)
     print('PASS: import, generation and policy isolation', flush=True)
 
+    def offered():
+        result = subprocess.run(['ssh-add', '-L'], env=env, capture_output=True, text=True)
+        if result.returncode == 1 and 'no identities' in result.stdout:
+            return []
+        assert result.returncode == 0, result.stderr
+        return [' '.join(line.split()[:2]) for line in result.stdout.splitlines()]
+
+    def check_unbound():
+        # ssh-add -T asks for a signature without binding to an SSH connection.
+        challenge = subprocess.run(['ssh-add', '-T', authorized], env=env, capture_output=True, text=True)
+        assert challenge.returncode == 1 and 'agent refused operation' in challenge.stderr, challenge.stderr
+
     # Start a new agent after import, with no local private key, no upstream,
     # no certificates and no host profiles. Trust the generated sshd key only.
     start(certssh, 'agent', '-upstream', 'none')
     ready(Path(env['SSH_AUTH_SOCK']).is_socket)
     assert fingerprint in subprocess.check_output(['ssh-add', '-l'], env=env, text=True)
-    assert subprocess.check_output(['ssh-add', '-L'], env=env, text=True).split()[:2] == public.split()
+    assert offered() == [public]
     host = keygen(work / 'host')
     ssh_port = port()
     known = work / 'known_hosts'
     known.write_text(f'[127.0.0.1]:{ssh_port} {host}\n')
     authorized = work / 'authorized_keys'
     authorized.write_text(public + '\n')
-    # ssh-add -T asks for a signature without binding to an SSH connection.
-    challenge = subprocess.run(['ssh-add', '-T', authorized], env=env, capture_output=True, text=True)
-    assert challenge.returncode == 1 and 'agent refused operation' in challenge.stderr, challenge.stderr
+    check_unbound()
     sshd_config = work / 'sshd_config'
     sshd_config.write_text(f'''Port {ssh_port}
 ListenAddress 127.0.0.1
@@ -213,11 +286,89 @@ LogLevel ERROR
         subprocess.run([certssh, 'keys', 'import', 'personal', '-'], env=env,
                        input=private.read_bytes(), check=True, stdout=subprocess.DEVNULL)
     assert keys('public', 'personal').strip() == imported
-    offered = subprocess.check_output(['ssh-add', '-L'], env=env, text=True).splitlines()
-    assert [' '.join(line.split()[:2]) for line in offered] == [rsa, imported]
+
+    assert offered() == [rsa, imported]
     authorized.write_text(imported + '\n')
     ssh()
     print('PASS: fresh agent, SSH, remove/add and owner switch', flush=True)
+
+    issue = setup_claims(api, root, work)
+    oid, other = str(uuid.uuid4()), str(uuid.uuid4())
+    human, human_id = issue('humans', oid)
+    login(human, '-context', 'claims')
+    assert keys('owner').strip() == f'owner: {oid}'
+    assert not keys('list').strip()
+    keys('generate', 'work')
+    public = keys('public', 'work').strip()
+    delegated, agent_id = issue('agents', oid)
+    assert human_id != agent_id
+
+    # Removing a name hides it, but the raw token can still sign arbitrary data.
+    index = 'certssh-index-v2/data/certssh/users/' + oid
+    key = f'ssh-keys-v2/keys/{oid}-work'
+    sign = f'ssh-keys-v2/sign/{oid}-work'
+    challenge = {'input': 'YQ==', 'key_version': 1}
+    keys('remove', 'work')
+    assert not offered()
+    assert api(delegated, 'PUT', sign, challenge)['data']['signature']
+    keys('add', 'work')
+    # A key enrolled after token issuance needs no additional grants.
+    keys('generate', 'later', '-type', 'rsa-2048')
+    later = keys('public', 'later').strip()
+    assert offered() == [public, later]
+
+    for mount in ['humans', 'agents']:
+        stranger, _ = issue(mount, other)
+        api(stranger, 'GET', index, deny=True)
+        api(stranger, 'GET', key, deny=True)
+        api(stranger, 'PUT', sign, challenge, deny=True)
+        api(stranger, 'PUT', index, {'data': {'version': 1, 'keys': []}}, deny=True)
+        api(stranger, 'PUT', key + '/rotate', {}, deny=True)
+    for path in ['ssh-keys-v2/keys', 'certssh-index-v2/metadata/certssh/users']:
+        api(delegated, 'LIST', path, deny=True)
+    api(delegated, 'PUT', index, {'data': {'version': 1, 'keys': []}}, deny=True)
+    api(delegated, 'PUT', f'ssh-keys-v2/keys/{oid}-other', {'type': 'ed25519'}, deny=True)
+    api(delegated, 'GET', 'ssh-keys-v2/wrapping_key', deny=True)
+    api(delegated, 'PUT', key + '/import', {'type': 'ed25519', 'ciphertext': 'AA=='}, deny=True)
+    api(delegated, 'PUT', key + '/rotate', {}, deny=True)
+    api(delegated, 'PUT', key + '/config', {'deletion_allowed': True}, deny=True)
+    api(delegated, 'DELETE', key, deny=True)
+    print('PASS: JWT claim ownership, token scope and cross-user isolation', flush=True)
+
+    login(delegated, '-as', 'agent', '-context', 'delegated', '-backend', backend, '-host-ca', '-',
+          '-delegated-keys', 'ssh-keys-v2,certssh-index-v2', '-key-owner-field', 'oid', f'http://{addr}')
+    assert keys('owner').strip() == f'owner: {oid}'
+    assert offered() == [public, later]
+    assert [line.split()[0] for line in keys('list').splitlines()] == ['work', 'later']
+    assert keys('public', 'work').strip() == public
+    for args in [('generate', 'other'), ('import', 'other', '-'), ('remove', 'work'), ('add', 'work')]:
+        result = subprocess.run([certssh, 'keys', *args], env=env, input='', capture_output=True, text=True)
+        assert result.returncode and 'human' in result.stderr, result.stderr
+    ssh(False)  # Bob's key is still the only one authorized.
+    for pub in [public, later]:
+        authorized.write_text(pub + '\n')
+        check_unbound()
+        ssh()
+    subprocess.run([certssh, 'logout'], env=env, check=True)
+    api(delegated, 'GET', 'auth/token/lookup-self', deny=True)
+    assert not offered()
+    ssh(False)
+    # Even a token with full access to the right keys lacks the agent grant.
+    # Conversely, an agent grant alone cannot make an invalid oid an owner.
+    invalid, _ = issue('agents', 'not-a-uuid')
+    for token in [human, invalid]:
+        login(token, '-as', 'agent')
+        for command in ['owner', 'list']:
+            result = subprocess.run([certssh, 'keys', command], env=env, capture_output=True, text=True)
+            assert result.returncode and not result.stdout, result.stderr
+        assert not offered()
+        ssh(False)
+    # A fresh token reuses the saved mounts and owner field.
+    fresh, _ = issue('agents', oid)
+    login(fresh, '-as', 'agent')
+    assert offered() == [public, later]
+    ssh()
+    print('PASS: delegated SSH, management denial, logout and re-login', flush=True)
 
 
 if __name__ == '__main__':

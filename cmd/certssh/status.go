@@ -83,11 +83,11 @@ func cmdStatus(g *globals, args []string) error {
 		sess, serr := store.Load(name)
 		switch {
 		case errors.Is(serr, session.ErrNoSession):
-			fmt.Fprintf(w, "Session\tnot logged in (certssh login -context %s)\n", name)
+			fmt.Fprintf(w, "Session\tnot logged in (%s -context %s)\n", loginHint(ctx, nil), name)
 		case serr != nil:
 			fmt.Fprintf(w, "Session\tunreadable: %v\n", serr)
 		case sess.Expired(now):
-			fmt.Fprintf(w, "Session\t%s, %s, expired (certssh login -context %s)\n", sess.DisplayName, sess.Persona, name)
+			fmt.Fprintf(w, "Session\t%s, %s, expired (%s -context %s)\n", sess.DisplayName, sess.Persona, loginHint(ctx, sess), name)
 		default:
 			left := ""
 			if !sess.ExpiresAt.IsZero() {

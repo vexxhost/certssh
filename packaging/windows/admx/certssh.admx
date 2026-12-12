@@ -57,6 +57,7 @@
       <elements>
         <text id="PersonalTransitMount" valueName="PersonalTransitMount" required="true" />
         <text id="PersonalIndexMount" valueName="PersonalIndexMount" required="true" />
+        <text id="PersonalOwnerField" valueName="PersonalOwnerField" />
       </elements>
     </policy>
     <policy name="LoginOnDemand" class="Machine"

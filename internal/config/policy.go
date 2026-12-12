@@ -25,13 +25,14 @@ const (
 	policyUnknownHost   = "UnknownHost"
 	policyTransitMount  = "PersonalTransitMount"
 	policyIndexMount    = "PersonalIndexMount"
+	policyOwnerField    = "PersonalOwnerField"
 )
 
 // PolicyValues lists every value certssh reads from PolicyKey.
 var PolicyValues = []string{
 	policyAddress, policyMount, policyWAMClientID, policyWAMTenantID, policyWAMScope, policyWAMMount,
 	policyLoginOnDemand, policyKeyStorage, policyUnknownHost,
-	policyTransitMount, policyIndexMount,
+	policyTransitMount, policyIndexMount, policyOwnerField,
 }
 
 // policyConfig turns the policy's registry values (strings, or uint64 for
@@ -87,11 +88,19 @@ func policyConfig(values map[string]any) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if transit != "" || index != "" {
+	field, err := str(policyOwnerField)
+	if err != nil {
+		return nil, err
+	}
+	if transit != "" || index != "" || field != "" {
 		if address == "" || transit == "" || index == "" {
 			return nil, fmt.Errorf("personal keys require %s, %s and %s", policyAddress, policyTransitMount, policyIndexMount)
 		}
-		c.Contexts[c.Current].PersonalKeys = &PersonalKeys{TransitMount: transit, IndexMount: index}
+		keys := &PersonalKeys{TransitMount: transit, IndexMount: index}
+		if field != "" {
+			keys.Owner = KeyOwner{Source: OwnerTokenMetadata, Field: field}
+		}
+		c.Contexts[c.Current].PersonalKeys = keys
 	}
 	if v, ok := values[policyLoginOnDemand]; ok {
 		n, ok := v.(uint64)

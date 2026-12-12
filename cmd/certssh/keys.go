@@ -21,10 +21,13 @@ import (
 	"github.com/vexxhost/certssh/internal/session"
 )
 
-const keysUsage = `Usage: certssh keys <command> (current context, human login)
+const keysUsage = `Usage: certssh keys <command> (current context)
 
   list                         Refresh and list names, types and fingerprints
   public <name>                Print an enrolled SSH public key
+  owner                        Print the effective key owner UUID
+
+Human login only:
   generate <name> [-type type] Generate a non-exportable Transit key (default ed25519)
   import <name> <path|->       Import a private key from a trusted file or stdin
   remove <name>                Hide a key from the index; this is NOT revocation
@@ -54,7 +57,7 @@ func cmdKeys(g *globals, args []string) error {
 	case "help":
 		fs.Usage()
 		return nil
-	case "list":
+	case "list", "owner":
 		want = 0
 	case "import":
 		want = 2
@@ -91,15 +94,30 @@ func cmdKeys(g *globals, args []string) error {
 	if err != nil {
 		return err
 	}
-	if c.PersonalKeys == nil {
-		return fmt.Errorf("personal_keys is not configured for context %q", name)
-	}
 	s, err := g.store().Load(name)
 	if err != nil && !errors.Is(err, session.ErrNoSession) {
 		return err
 	}
-	if s == nil || s.Context != name || s.Persona != config.PersonaHuman || s.Token == "" || s.Expired(time.Now()) {
-		return fmt.Errorf("personal keys require a current human session for %q; run certssh login", name)
+	readOnly := action == "list" || action == "public" || action == "owner"
+	login := "certssh login"
+	if readOnly {
+		login = loginHint(c, s)
+	}
+	if s == nil || s.Context != name || s.Token == "" || s.Expired(time.Now()) {
+		return fmt.Errorf("personal keys require a current session for %q; run %s", name, login)
+	}
+	if !readOnly && s.Persona != config.PersonaHuman {
+		return fmt.Errorf("keys %s requires a human session for %q; run certssh login", action, name)
+	}
+	if c.KeysFor(s.Persona) == nil {
+		switch s.Persona {
+		case config.PersonaAgent:
+			return fmt.Errorf("delegated_keys is not configured for context %q", name)
+		case config.PersonaHuman:
+			return fmt.Errorf("personal_keys is not configured for context %q", name)
+		default:
+			return fmt.Errorf("unknown session persona for context %q", name)
+		}
 	}
 	b, err := backends.Open(name, c)
 	if err != nil {
@@ -111,9 +129,9 @@ func cmdKeys(g *globals, args []string) error {
 	}
 	err = runKeys(g, keys, s, action, keyType, pos)
 	if errors.Is(err, backend.ErrSessionExpired) {
-		return fmt.Errorf("%w; run certssh login", err)
+		return fmt.Errorf("%w; run %s", err, login)
 	}
-	if err == nil && action != "public" {
+	if err == nil && action != "public" && action != "owner" {
 		_ = agent.RequestReload(cfg.SocketPath())
 	}
 	return err
@@ -124,6 +142,13 @@ func runKeys(g *globals, b backend.PersonalKeys, s *backend.Session, action, key
 	var key backend.PersonalKey
 	var err error
 	switch action {
+	case "owner":
+		owner, err := b.PersonalOwner(ctx, s)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(g.out, "owner: %s\n", owner)
+		return err
 	case "list", "public":
 		keys, err := b.PersonalKeys(ctx, s)
 		if err != nil {

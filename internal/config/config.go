@@ -73,9 +73,10 @@ type Context struct {
 	// HostCAPatterns limits which host names the host CA is trusted for.
 	HostCAPatterns []string `yaml:"host_ca_patterns,omitempty"`
 	// Key overrides agent.key for this context.
-	Key          string        `yaml:"key,omitempty"`
-	Local        *Local        `yaml:"local,omitempty"`
-	PersonalKeys *PersonalKeys `yaml:"personal_keys,omitempty"`
+	Key           string        `yaml:"key,omitempty"`
+	Local         *Local        `yaml:"local,omitempty"`
+	PersonalKeys  *PersonalKeys `yaml:"personal_keys,omitempty"`
+	DelegatedKeys *PersonalKeys `yaml:"delegated_keys,omitempty"`
 }
 
 // Login describes how a persona logs in.
@@ -106,16 +107,59 @@ type CA struct {
 	Host string `yaml:"host,omitempty"`
 }
 
-// PersonalKeys names the Transit and KV v2 mounts for human sessions.
-// The backend derives the owner from the session, never from configuration.
+// PersonalKeys names the Transit and KV v2 mounts for a persona.
 type PersonalKeys struct {
-	TransitMount string `yaml:"transit_mount"`
-	IndexMount   string `yaml:"index_mount"`
+	TransitMount string   `yaml:"transit_mount"`
+	IndexMount   string   `yaml:"index_mount"`
+	Owner        KeyOwner `yaml:"owner,omitempty"`
 }
+
+// KeyOwner selects where to read the owner's ID from the live token.
+// An omitted source uses the entity ID for human sessions only.
+type KeyOwner struct {
+	Source string `yaml:"source,omitempty"`
+	Field  string `yaml:"field,omitempty"`
+}
+
+// Sources for KeyOwner.
+const (
+	OwnerEntityID      = "entity_id"
+	OwnerTokenMetadata = "token_metadata"
+)
+
+var ownerField = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // Mounts are relative API paths. Allow nested mounts but no empty, dot or
 // escaped segments that could change the request path.
 var mountPath = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$`)
+
+func (keys *PersonalKeys) validate(field string) error {
+	if keys == nil {
+		return nil
+	}
+	if !mountPath.MatchString(keys.TransitMount) {
+		return fmt.Errorf("%s.transit_mount must be a relative mount path, for example ssh-keys", field)
+	}
+	if !mountPath.MatchString(keys.IndexMount) {
+		return fmt.Errorf("%s.index_mount must be a relative mount path, for example secret", field)
+	}
+	switch keys.Owner.Source {
+	case "", OwnerEntityID:
+		if field == "delegated_keys" {
+			return errors.New("delegated_keys.owner.source must be token_metadata")
+		}
+		if keys.Owner.Field != "" {
+			return fmt.Errorf("%s.owner.field requires owner.source token_metadata", field)
+		}
+	case OwnerTokenMetadata:
+		if !ownerField.MatchString(keys.Owner.Field) {
+			return fmt.Errorf("%s.owner.field must be an ASCII identifier, for example oid", field)
+		}
+	default:
+		return fmt.Errorf("%s.owner.source %q is not supported", field, keys.Owner.Source)
+	}
+	return nil
+}
 
 // Profiles says where a context's site profile comes from.
 type Profiles struct {
@@ -525,19 +569,20 @@ func (ctx *Context) validate() error {
 		if ctx.PersonalKeys != nil {
 			return errors.New("personal_keys requires the openbao or vault backend")
 		}
+		if ctx.DelegatedKeys != nil {
+			return errors.New("delegated_keys requires the openbao or vault backend")
+		}
 		if ctx.Local == nil || ctx.Local.UserCAKey == "" {
 			return errors.New("local.user_ca_key is required for the local backend")
 		}
 	default:
 		return fmt.Errorf("unknown backend %q", ctx.Backend)
 	}
-	if keys := ctx.PersonalKeys; keys != nil {
-		if !mountPath.MatchString(keys.TransitMount) {
-			return errors.New("personal_keys.transit_mount must be a relative mount path, for example ssh-keys")
-		}
-		if !mountPath.MatchString(keys.IndexMount) {
-			return errors.New("personal_keys.index_mount must be a relative mount path, for example secret")
-		}
+	if err := ctx.PersonalKeys.validate("personal_keys"); err != nil {
+		return err
+	}
+	if err := ctx.DelegatedKeys.validate("delegated_keys"); err != nil {
+		return err
 	}
 	switch ctx.Principals {
 	case "", "one", "many":
@@ -614,6 +659,18 @@ func (ctx *Context) BackendName() string {
 		return "openbao"
 	}
 	return ctx.Backend
+}
+
+// KeysFor returns only the mounts explicitly configured for this persona.
+func (ctx *Context) KeysFor(persona string) *PersonalKeys {
+	switch persona {
+	case PersonaHuman:
+		return ctx.PersonalKeys
+	case PersonaAgent:
+		return ctx.DelegatedKeys
+	default:
+		return nil
+	}
 }
 
 // LoginFor returns the login settings for a persona with defaults applied.
