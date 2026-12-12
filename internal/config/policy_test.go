@@ -14,7 +14,7 @@ func TestPolicyConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := c.Contexts["openbao.example.com"]
-	if c.Current != "openbao.example.com" || ctx == nil || ctx.Address != "https://openbao.example.com" {
+	if c.Current != "openbao.example.com" || ctx == nil || ctx.Address != "https://openbao.example.com" || ctx.PersonalKeys != nil {
 		t.Fatalf("context: %+v", c)
 	}
 	if l := ctx.LoginFor(PersonaHuman); l.Method != "oidc" || l.Mount != "entra" {
@@ -46,11 +46,42 @@ func TestPolicyWindowsSignIn(t *testing.T) {
 	}
 }
 
+func TestPolicyPersonalKeys(t *testing.T) {
+	p, err := policyConfig(map[string]any{
+		policyAddress: "https://openbao.example.com", policyMount: "entra",
+		policyTransitMount: " ssh-keys ", policyIndexMount: "secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c Config
+	if err := c.layer(PolicyKey, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := c.Contexts[c.Current]
+	if !c.IsManaged(c.Current) || ctx.LoginFor(PersonaHuman).Mount != "entra" || ctx.PersonalKeys == nil ||
+		*ctx.PersonalKeys != (PersonalKeys{TransitMount: "ssh-keys", IndexMount: "secret"}) {
+		t.Fatalf("unexpected managed context: %+v", ctx)
+	}
+	ctx.PersonalKeys.IndexMount = "other"
+	if err := c.CheckManaged(); err == nil {
+		t.Fatal("accepted changed managed index mount")
+	}
+}
+
 func TestPolicyRejectsBadValues(t *testing.T) {
 	for _, values := range []map[string]any{
 		{policyAddress: "openbao.example.com"},
 		{policyAddress: uint64(1)},
 		{policyLoginOnDemand: "yes"},
+		{policyTransitMount: "ssh-keys", policyIndexMount: "secret"},
+		{policyAddress: "https://x", policyTransitMount: "ssh-keys"},
+		{policyAddress: "https://x", policyIndexMount: "secret"},
+		{policyAddress: "https://x", policyTransitMount: uint64(1), policyIndexMount: "secret"},
+		{policyAddress: "https://x", policyTransitMount: "ssh-keys", policyIndexMount: uint64(1)},
 	} {
 		if _, err := policyConfig(values); err == nil {
 			t.Errorf("accepted %v", values)

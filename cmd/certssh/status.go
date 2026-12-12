@@ -109,6 +109,12 @@ func cmdStatus(g *globals, args []string) error {
 			}
 			fmt.Fprintf(w, "Key\t%s%s\n", c.Key, where)
 		}
+		if c.PersonalState != "" || len(c.PersonalKeys) > 0 {
+			fmt.Fprintf(w, "Personal keys\t%d (%s)\n", len(c.PersonalKeys), c.PersonalState)
+			for _, key := range c.PersonalKeys {
+				fmt.Fprintf(w, "\t%s\n", key)
+			}
+		}
 		fmt.Fprintf(w, "Profiles\t%d\n", c.Profiles)
 		if len(c.Certificates) > 0 {
 			fmt.Fprintf(w, "Certificates\tPRINCIPALS\tSERIAL\tEXPIRES\tLAST USED\n")

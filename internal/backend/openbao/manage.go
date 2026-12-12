@@ -1,0 +1,206 @@
+package openbao
+
+import (
+	"context"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rsa"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/openbao/openbao/api/v2"
+	"golang.org/x/crypto/ssh"
+
+	"github.com/vexxhost/certssh/internal/backend"
+)
+
+// GeneratePersonal creates a new non-exportable Transit key and enrolls it.
+func (b *Backend) GeneratePersonal(ctx context.Context, s *backend.Session, name, keyType string) (backend.PersonalKey, error) {
+	return b.createPersonal(ctx, s, name, keyType, nil)
+}
+
+// ImportPersonal accepts private keys as returned by ssh.ParseRawPrivateKey.
+func (b *Backend) ImportPersonal(ctx context.Context, s *backend.Session, name string, privateKey any) (backend.PersonalKey, error) {
+	if p, ok := privateKey.(*ed25519.PrivateKey); ok && p != nil {
+		privateKey = *p // PKCS#8 marshaling takes the value, not the pointer.
+	}
+	switch k := privateKey.(type) {
+	case ed25519.PrivateKey:
+		if len(k) == ed25519.PrivateKeySize && k.Equal(ed25519.NewKeyFromSeed(k.Seed())) {
+			return b.createPersonal(ctx, s, name, "ed25519", k)
+		}
+	case *rsa.PrivateKey:
+		if k != nil && k.N != nil && k.Validate() == nil {
+			return b.createPersonal(ctx, s, name, fmt.Sprintf("rsa-%d", k.N.BitLen()), k)
+		}
+	}
+	return backend.PersonalKey{}, errors.New("expected a valid Ed25519 or RSA private key")
+}
+
+func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, keyType string, private crypto.Signer) (backend.PersonalKey, error) {
+	var zero backend.PersonalKey
+	switch keyType {
+	case "ed25519", "rsa-2048", "rsa-3072", "rsa-4096":
+	default:
+		return zero, errors.New("key type must be ed25519, rsa-2048, rsa-3072 or rsa-4096")
+	}
+	owner, err := b.keyOwner(ctx, s, name)
+	if err != nil {
+		return zero, err
+	}
+	// Check both stores: removed keys still exist in Transit, and a stale
+	// index entry would expose the new key before verification.
+	names, _, err := b.readIndex(ctx, s, owner)
+	if err != nil {
+		return zero, err
+	}
+	if slices.Contains(names, name) {
+		return zero, fmt.Errorf("key %q is already enrolled", name)
+	}
+	if len(names) >= maxPersonalKeys {
+		return zero, errors.New("personal key index is full")
+	}
+	existing, err := b.readPersonalKey(ctx, s, owner, name)
+	if err != nil {
+		return zero, err
+	}
+	if existing.PublicKey != nil {
+		return zero, fmt.Errorf("key %q already exists in Transit; to enroll it use certssh keys add %s", name, name)
+	}
+	c, err := b.with(s.Token)
+	if err != nil {
+		return zero, err
+	}
+	path := b.transitPath(owner, name)
+	params := map[string]any{"type": keyType, "exportable": false, "allow_plaintext_backup": false}
+	var expected ssh.PublicKey
+	if private != nil {
+		expected, err = ssh.NewPublicKey(private.Public())
+		if err != nil {
+			return zero, err
+		}
+		ciphertext, err := b.wrapPersonal(ctx, s, c, private)
+		if err != nil {
+			return zero, fmt.Errorf("wrapping private key: %w", err)
+		}
+		path += "/import"
+		params["ciphertext"] = ciphertext
+		params["hash_function"] = "SHA256"
+	}
+	resp, err := c.Logical().WriteWithContext(ctx, path, params)
+	if err != nil {
+		return zero, fmt.Errorf("creating Transit key %q: %w", name, b.classify(ctx, s, err))
+	}
+	// Transit can return success with a warning for an existing key.
+	if resp != nil && len(resp.Warnings) != 0 {
+		return zero, fmt.Errorf("could not confirm creation of %q in Transit: %s; check the key before using certssh keys add %s", name, cleanErrors(resp.Warnings), name)
+	}
+	key, err := b.readPersonalKey(ctx, s, owner, name)
+	if err == nil && key.PublicKey == nil {
+		err = errors.New("no public key returned by Transit")
+	}
+	if err == nil {
+		if key.Version != 1 || !matchesPersonalType(key.PublicKey, keyType) {
+			return zero, fmt.Errorf("unexpected version or type for new key %q; refusing to enroll it", name)
+		}
+		if expected != nil && ssh.FingerprintSHA256(key.PublicKey) != ssh.FingerprintSHA256(expected) {
+			return zero, fmt.Errorf("imported key %q has a different fingerprint; refusing to enroll it", name)
+		}
+		err = b.changeIndex(ctx, s, owner, name, true)
+	}
+	if err != nil {
+		return zero, fmt.Errorf("created Transit key %q but could not enroll it: %w; verify the key and run certssh keys add %s", name, err, name)
+	}
+	return key, nil
+}
+
+func matchesPersonalType(public ssh.PublicKey, keyType string) bool {
+	if keyType == "ed25519" {
+		return public.Type() == ssh.KeyAlgoED25519
+	}
+	pub, ok := public.(ssh.CryptoPublicKey)
+	if !ok {
+		return false
+	}
+	r, ok := pub.CryptoPublicKey().(*rsa.PublicKey)
+	return ok && keyType == fmt.Sprintf("rsa-%d", r.N.BitLen())
+}
+
+func (b *Backend) keyOwner(ctx context.Context, s *backend.Session, name string) (string, error) {
+	if !backend.ValidKeyName(name) {
+		return "", fmt.Errorf("invalid personal key name %q", name)
+	}
+	return b.personalOwner(ctx, s)
+}
+
+// AddPersonal enrolls an existing key in the session owner's index.
+func (b *Backend) AddPersonal(ctx context.Context, s *backend.Session, name string) (backend.PersonalKey, error) {
+	owner, err := b.keyOwner(ctx, s, name)
+	if err != nil {
+		return backend.PersonalKey{}, err
+	}
+	key, err := b.readPersonalKey(ctx, s, owner, name)
+	if err != nil {
+		return backend.PersonalKey{}, err
+	}
+	if key.PublicKey == nil {
+		return backend.PersonalKey{}, fmt.Errorf("no Transit key named %q", name)
+	}
+	if err := b.changeIndex(ctx, s, owner, name, true); err != nil {
+		return backend.PersonalKey{}, err
+	}
+	return key, nil
+}
+
+// RemovePersonal only hides the key. It never revokes or deletes it.
+func (b *Backend) RemovePersonal(ctx context.Context, s *backend.Session, name string) error {
+	owner, err := b.keyOwner(ctx, s, name)
+	if err != nil {
+		return err
+	}
+	return b.changeIndex(ctx, s, owner, name, false)
+}
+
+// Only retry a conflicting KV write. Never repeat a Transit operation.
+func (b *Backend) changeIndex(ctx context.Context, s *backend.Session, owner, name string, add bool) error {
+	c, err := b.with(s.Token)
+	if err != nil {
+		return err
+	}
+	for range 5 {
+		names, version, err := b.readIndex(ctx, s, owner)
+		if err != nil {
+			return err
+		}
+		i := slices.Index(names, name)
+		if add {
+			if i >= 0 {
+				return nil
+			}
+			if len(names) >= maxPersonalKeys {
+				return errors.New("personal key index is full")
+			}
+			names = append(names, name)
+		} else {
+			if i < 0 {
+				return fmt.Errorf("key %q is not enrolled", name)
+			}
+			names = slices.Delete(names, i, i+1)
+		}
+		_, err = c.Logical().WriteWithContext(ctx, b.indexPath(owner), map[string]any{
+			"options": map[string]int{"cas": version},
+			"data":    map[string]any{"version": 1, "keys": names},
+		})
+		if err == nil {
+			return nil
+		}
+		var re *api.ResponseError
+		if !errors.As(err, &re) || re.StatusCode != http.StatusBadRequest || !strings.Contains(cleanErrors(re.Errors), "check-and-set parameter did not match") {
+			return b.classify(ctx, s, err)
+		}
+	}
+	return errors.New("personal key index changed repeatedly; please retry")
+}

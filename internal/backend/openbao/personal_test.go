@@ -1,0 +1,264 @@
+package openbao
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+
+	"github.com/vexxhost/certssh/internal/backend"
+	"github.com/vexxhost/certssh/internal/config"
+)
+
+func runtimeBackend(t *testing.T, owner string, handle func(*http.Request) any) (*Backend, *backend.Session) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Vault-Token") != "alice-token" {
+			t.Error("wrong token")
+		}
+		var data any
+		if r.Method == "GET" && r.URL.Path == "/v1/auth/token/lookup-self" {
+			data = map[string]string{"entity_id": owner}
+		} else {
+			data = handle(r)
+		}
+		if data == nil {
+			w.WriteHeader(404)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	t.Cleanup(srv.Close)
+	b, err := New("test", &config.Context{Address: srv.URL, PersonalKeys: &config.PersonalKeys{TransitMount: "ssh", IndexMount: "kv"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, &backend.Session{Context: "test", Token: "alice-token", Persona: "human"}
+}
+
+func runtimeIndex(names any) map[string]any {
+	return map[string]any{"metadata": map[string]int{"version": 5}, "data": map[string]any{"version": 1, "keys": names}}
+}
+
+func runtimeMetadata(name, kind, public string) map[string]any {
+	return map[string]any{
+		"name": name, "type": kind, "supports_signing": true, "derived": false,
+		"exportable": false, "allow_plaintext_backup": false, "latest_version": 2,
+		"keys": map[string]any{"1": map[string]string{"public_key": "obsolete"}, "2": map[string]string{"public_key": public}},
+	}
+}
+
+func TestPersonalKeysOrdered(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	names := []string{"work", "gone", "home", "a", "b", "c", "d", "e", "f"}
+	var active, started atomic.Int32
+	parallel := make(chan struct{})
+	b, s := runtimeBackend(t, "alice", func(r *http.Request) any {
+		if r.Method != "GET" {
+			t.Errorf("unexpected %s", r.Method)
+		}
+		if r.URL.Path == "/v1/kv/data/certssh/users/alice" {
+			return runtimeIndex(names)
+		}
+		name, ok := strings.CutPrefix(r.URL.Path, "/v1/ssh/keys/alice-")
+		if !ok || !slices.Contains(names, name) {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		n := active.Add(1)
+		defer active.Add(-1)
+		if n > 4 {
+			t.Errorf("too many concurrent reads: %d", n)
+		}
+		switch started.Add(1) {
+		case 1:
+			select {
+			case <-parallel:
+			case <-time.After(5 * time.Second):
+				t.Error("no concurrent Transit reads")
+			}
+		case 2:
+			close(parallel)
+		}
+		if name == "gone" {
+			return nil
+		}
+		return runtimeMetadata("alice-"+name, "ed25519", base64.StdEncoding.EncodeToString(pub))
+	})
+	keys, err := b.PersonalKeys(t.Context(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, k := range keys {
+		if k.Owner != "alice" || k.Version != 2 || k.PublicKey.Type() != ssh.KeyAlgoED25519 {
+			t.Fatalf("unexpected key %+v", k)
+		}
+		got = append(got, k.Name)
+	}
+	if !slices.Equal(got, slices.Delete(names, 1, 2)) {
+		t.Fatalf("wrong order: %v", got)
+	}
+}
+
+func TestPersonalKeysRejectInvalidData(t *testing.T) {
+	oversized := make([]string, maxPersonalKeys+1)
+	for i := range oversized {
+		oversized[i] = fmt.Sprintf("key%d", i)
+	}
+	for name, index := range map[string]any{
+		"oversized": runtimeIndex(oversized),
+		"duplicate": runtimeIndex([]string{"work", "work"}), "path": runtimeIndex([]string{"../bob"}),
+		"wrong type": runtimeIndex([]int{1}), "null": runtimeIndex(nil),
+		"bad schema": map[string]any{"metadata": map[string]int{"version": 1}, "data": map[string]any{"version": 2, "keys": []string{}}},
+		"no CAS":     map[string]any{"data": runtimeIndex([]string{})["data"]},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, s := runtimeBackend(t, "alice", func(r *http.Request) any {
+				if r.URL.Path != "/v1/kv/data/certssh/users/alice" {
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+				return index
+			})
+			if _, err := b.PersonalKeys(t.Context(), s); err == nil {
+				t.Fatal("accepted invalid index")
+			}
+		})
+	}
+	for field, value := range map[string]any{
+		"name": "bob-work", "type": "ecdsa-p256", "supports_signing": false,
+		"exportable": true, "derived": true, "allow_plaintext_backup": true, "soft_deleted": true,
+		"latest_version": 1.5, "keys": map[string]any{"2": map[string]string{"public_key": "short"}},
+	} {
+		t.Run(field, func(t *testing.T) {
+			pub, _, _ := ed25519.GenerateKey(rand.Reader)
+			d := runtimeMetadata("alice-work", "ed25519", base64.StdEncoding.EncodeToString(pub))
+			d[field] = value
+			b, s := runtimeBackend(t, "alice", func(*http.Request) any { return d })
+			if _, err := b.readPersonalKey(t.Context(), s, "alice", "work"); err == nil {
+				t.Fatal("accepted invalid metadata")
+			}
+		})
+	}
+}
+
+func TestSignPersonal(t *testing.T) {
+	pub, ed, _ := ed25519.GenerateKey(rand.Reader)
+	r, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, _ := x509.MarshalPKIXPublicKey(&r.PublicKey)
+	rsaPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	data := []byte("test authentication request")
+	for _, tc := range []struct {
+		format, kind, public, hash string
+		flags                      agent.SignatureFlags
+		private                    any
+	}{
+		{ssh.KeyAlgoED25519, "ed25519", base64.StdEncoding.EncodeToString(pub), "", 0, ed},
+		{ssh.KeyAlgoRSASHA256, "rsa-2048", rsaPEM, "sha2-256", agent.SignatureFlagRsaSha256, r},
+		{ssh.KeyAlgoRSASHA512, "rsa-2048", rsaPEM, "sha2-512", agent.SignatureFlagRsaSha512, r},
+	} {
+		t.Run(tc.format, func(t *testing.T) {
+			signer, err := ssh.NewSignerFromKey(tc.private)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sig, err := signer.(ssh.AlgorithmSigner).SignWithAlgorithm(rand.Reader, data, tc.format)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, s := runtimeBackend(t, "alice", func(req *http.Request) any {
+				if req.URL.Path == "/v1/ssh/keys/alice-work" {
+					return runtimeMetadata("alice-work", tc.kind, tc.public)
+				}
+				if req.Method != "PUT" || req.URL.Path != "/v1/ssh/sign/alice-work" {
+					t.Errorf("unexpected %s %s", req.Method, req.URL.Path)
+				}
+				var body map[string]any
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if body["key_version"] != float64(2) || body["input"] != base64.StdEncoding.EncodeToString(data) {
+					t.Errorf("bad request: %v", body)
+				}
+				if tc.hash == "" && len(body) != 2 || tc.hash != "" && (body["hash_algorithm"] != tc.hash || body["signature_algorithm"] != "pkcs1v15") {
+					t.Errorf("wrong algorithm: %v", body)
+				}
+				return map[string]any{"key_version": 2, "signature": "vault:v2:" + base64.StdEncoding.EncodeToString(sig.Blob)}
+			})
+			k, err := b.readPersonalKey(t.Context(), s, "alice", "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := b.SignPersonal(t.Context(), s, k, data, tc.flags)
+			if err != nil || got.Format != tc.format || signer.PublicKey().Verify(data, got) != nil {
+				t.Fatalf("got %v, %v", got, err)
+			}
+			badFlags := []agent.SignatureFlags{0, agent.SignatureFlagRsaSha256 | agent.SignatureFlagRsaSha512}
+			if tc.kind == "ed25519" {
+				badFlags[0] = agent.SignatureFlagRsaSha256
+			}
+			for _, flags := range badFlags {
+				if _, err := b.SignPersonal(t.Context(), s, k, data, flags); err == nil {
+					t.Errorf("accepted flags %d", flags)
+				}
+			}
+		})
+	}
+}
+
+func TestPersonalOwner(t *testing.T) {
+	unexpected := func(r *http.Request) any { t.Errorf("unexpected path %s", r.URL.Path); return nil }
+	for _, owner := range []string{"", "../bob", "*"} {
+		b, s := runtimeBackend(t, owner, unexpected)
+		if _, err := b.PersonalKeys(t.Context(), s); err == nil {
+			t.Error("accepted invalid entity ID")
+		}
+	}
+	b, s := runtimeBackend(t, "bob", unexpected)
+	k := backend.PersonalKey{Owner: "alice", Name: "work", PublicKey: pubKey(t), Version: 2}
+	if _, err := b.SignPersonal(t.Context(), s, k, nil, 0); !errors.Is(err, backend.ErrDenied) {
+		t.Errorf("foreign key: %v", err)
+	}
+	s.Persona = "agent"
+	if _, err := b.PersonalKeys(t.Context(), s); !errors.Is(err, backend.ErrDenied) {
+		t.Errorf("agent session: %v", err)
+	}
+}
+
+func TestSignPersonalRejectsInvalidResponse(t *testing.T) {
+	pub, private, _ := ed25519.GenerateKey(rand.Reader)
+	pk, _ := ssh.NewPublicKey(pub)
+	k := backend.PersonalKey{Owner: "alice", Name: "work", PublicKey: pk, Version: 2}
+	data := []byte("request")
+	valid := base64.StdEncoding.EncodeToString(ed25519.Sign(private, data))
+	for i, response := range []map[string]any{
+		{"key_version": 3, "signature": "vault:v2:" + valid},
+		{"key_version": 2, "signature": "vault:v3:" + valid},
+		{"key_version": 2, "signature": "vault:v2:" + base64.StdEncoding.EncodeToString(ed25519.Sign(private, []byte("different")))},
+		{"key_version": 2, "signature": "vault:v2:%%%"},
+	} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			b, s := runtimeBackend(t, "alice", func(*http.Request) any { return response })
+			if sig, err := b.SignPersonal(t.Context(), s, k, data, 0); err == nil || sig != nil {
+				t.Fatal("returned an invalid signature")
+			}
+		})
+	}
+}

@@ -17,6 +17,7 @@ const maxBinds = 16
 // Bind is a verified session-bind: the server the client is connected to.
 type Bind struct {
 	HostKey    ssh.PublicKey
+	SessionID  []byte
 	Forwarding bool
 }
 
@@ -47,7 +48,7 @@ func parseBind(contents []byte) (Bind, error) {
 	if err := key.Verify(msg.SessionID, &sig); err != nil {
 		return Bind{}, fmt.Errorf("session-bind signature does not verify: %w", err)
 	}
-	return Bind{HostKey: key, Forwarding: msg.Forwarding}, nil
+	return Bind{HostKey: key, SessionID: msg.SessionID, Forwarding: msg.Forwarding}, nil
 }
 
 // MarshalBind builds a session-bind request; it is used by tests and by

@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Disposable personal key integration test. From the repository root, run
+BAO_BIN=bao VAULT_BIN=vault python3 test/personal.py
+Requires Go, Python 3, OpenSSH >=8.9 (including sshd) and the server binaries.
+Pass --backend openbao or --backend vault to test just one server.
+"""
+
+import argparse
+import json
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, Request, build_opener
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def ready(check):
+    for _ in range(100):
+        try:
+            if check():
+                return
+        except (URLError, ConnectionError):
+            pass
+        time.sleep(0.1)
+    raise RuntimeError('service did not start')
+
+
+def exercise(backend, binary, certssh, work, stack):
+    print(f'== {backend}', flush=True)
+    env = dict(PATH=os.environ['PATH'], HOME=str(work), CERTSSH_SYSTEM_CONFIG='',
+               SSH_AUTH_SOCK=str(work / '.certssh/agent.sock'))
+
+    def start(*args, **extra_env):
+        proc = stack.enter_context(subprocess.Popen(args, env=dict(env, **extra_env), stdout=subprocess.DEVNULL))
+        stack.callback(proc.terminate)
+
+    addr = f'127.0.0.1:{port()}'
+    http = build_opener(ProxyHandler({}))
+    root = secrets.token_hex(24)
+    start(binary, 'server', '-dev', '-log-level=error', '-dev-no-store-token',
+          '-dev-listen-address=' + addr, BAO_DEV_ROOT_TOKEN_ID=root, VAULT_DEV_ROOT_TOKEN_ID=root)
+
+    def api(token, method, path, data=None, deny=False):
+        req = Request(f'http://{addr}/v1/{path}', method=method,
+                      headers={'X-Vault-Token': token, 'Content-Type': 'application/json'},
+                      data=json.dumps(data).encode() if data is not None else None)
+        try:
+            with http.open(req, timeout=10) as res:
+                result = json.loads(res.read() or '{}')
+        except HTTPError as err:
+            if deny and err.code == 403:
+                return
+            raise RuntimeError(f'{method} {path}: {err.code}: {err.read()}') from err
+        if deny:
+            raise RuntimeError(f'{method} {path} unexpectedly permitted')
+        return result
+
+    ready(lambda: api(root, 'GET', 'sys/health'))
+    api(root, 'PUT', 'sys/mounts/ssh-keys', {'type': 'transit'})
+    api(root, 'PUT', 'sys/auth/userpass', {'type': 'userpass'})
+    api(root, 'PUT', 'sys/policies/acl/personal', {'policy': (ROOT / 'examples/personal.hcl').read_text()})
+
+    def user(name):
+        password = {'password': secrets.token_hex(24)}
+        api(root, 'PUT', 'auth/userpass/users/' + name,
+            dict(password, token_policies=['personal'], token_no_default_policy=True))
+        token = api('', 'POST', 'auth/userpass/login/' + name, password)['auth']['client_token']
+        info = api(token, 'GET', 'auth/token/lookup-self')['data']
+        assert info['policies'] == ['personal'] and info['entity_id']
+        return token, info['entity_id']
+
+    alice, a = user('alice')
+    bob, b = user('bob')
+    assert a != b
+    index = 'secret/data/certssh/users/'
+    key = f'ssh-keys/keys/{a}-work'
+    for path in ['ssh-keys/keys', 'secret/metadata/certssh/users']:
+        api(alice, 'LIST', path, deny=True)
+    for field in ['exportable', 'allow_plaintext_backup']:
+        api(alice, 'PUT', key, {field: True}, deny=True)
+        api(alice, 'PUT', key + '/import', {'type': 'ed25519', field: True, 'ciphertext': 'AA=='}, deny=True)
+
+    config = work / '.config/certssh/config.yaml'
+    config.parent.mkdir(parents=True)
+    config.write_text(f'''current: test
+contexts:
+  test:
+    backend: {backend}
+    address: http://{addr}
+    ca: {{host: '-'}}
+    personal_keys: {{transit_mount: ssh-keys, index_mount: secret}}
+''')
+
+    def login(token):
+        result = subprocess.run([certssh, 'login', '-method', 'token'], env=dict(env, BAO_TOKEN=token),
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+
+    def keys(*args):
+        return subprocess.check_output([certssh, 'keys', *args], env=env, text=True)
+
+    def keygen(path, kind='ed25519'):
+        subprocess.run(['ssh-keygen', '-q', '-t', kind, '-N', '', '-f', path], env=env, check=True)
+        return ' '.join(Path(str(path) + '.pub').read_text().split()[:2])
+
+    login(alice)
+    with tempfile.TemporaryDirectory(dir=work) as src:
+        private = Path(src) / 'existing'
+        public = keygen(private)
+        fingerprint = subprocess.check_output(['ssh-keygen', '-lf', private], text=True).split()[1]
+        keys('import', 'work', private)
+    assert keys('public', 'work').strip() == public
+    assert fingerprint in keys('list')
+    metadata = api(alice, 'GET', key)['data']
+    assert not metadata['exportable'] and not metadata['allow_plaintext_backup']
+    assert metadata['type'] == 'ed25519' and metadata['latest_version'] == 1
+    for field in ['exportable', 'allow_plaintext_backup', 'deletion_allowed']:
+        api(alice, 'PUT', key + '/config', {field: True}, deny=True)
+    api(alice, 'GET', f'ssh-keys/export/signing-key/{a}-work', deny=True)
+    api(alice, 'GET', f'ssh-keys/backup/{a}-work', deny=True)
+    api(alice, 'DELETE', key, deny=True)
+
+    # Even knowing Alice's full key name and index path gives Bob no access.
+    api(bob, 'GET', key, deny=True)
+    api(bob, 'PUT', f'ssh-keys/keys/{a}-other', {'type': 'ed25519'}, deny=True)
+    api(bob, 'PUT', key + '/rotate', {}, deny=True)
+    api(bob, 'PUT', f'ssh-keys/sign/{a}-work', {'input': 'YQ==', 'key_version': 1}, deny=True)
+    api(bob, 'GET', index + a, deny=True)
+    api(bob, 'PUT', index + a, {'data': {'version': 1, 'keys': []}}, deny=True)
+    api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': ['work', a + '-work']}})
+    login(bob)
+    assert not keys('list').strip()
+    api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': []}})
+    keys('generate', 'work', '-type', 'rsa-2048')
+    rsa = keys('public', 'work').strip()
+    assert rsa.startswith('ssh-rsa ')
+    metadata = api(bob, 'GET', f'ssh-keys/keys/{b}-work')['data']
+    assert metadata['type'] == 'rsa-2048' and metadata['latest_version'] == 1
+    assert not metadata['exportable'] and not metadata['allow_plaintext_backup']
+
+    login(alice)
+    print('PASS: import, generation and policy isolation', flush=True)
+
+    # Start a new agent after import, with no local private key, no upstream,
+    # no certificates and no host profiles. Trust the generated sshd key only.
+    start(certssh, 'agent', '-upstream', 'none')
+    ready(Path(env['SSH_AUTH_SOCK']).is_socket)
+    assert fingerprint in subprocess.check_output(['ssh-add', '-l'], env=env, text=True)
+    assert subprocess.check_output(['ssh-add', '-L'], env=env, text=True).split()[:2] == public.split()
+    host = keygen(work / 'host')
+    ssh_port = port()
+    known = work / 'known_hosts'
+    known.write_text(f'[127.0.0.1]:{ssh_port} {host}\n')
+    authorized = work / 'authorized_keys'
+    authorized.write_text(public + '\n')
+    # ssh-add -T asks for a signature without binding to an SSH connection.
+    challenge = subprocess.run(['ssh-add', '-T', authorized], env=env, capture_output=True, text=True)
+    assert challenge.returncode == 1 and 'agent refused operation' in challenge.stderr, challenge.stderr
+    sshd_config = work / 'sshd_config'
+    sshd_config.write_text(f'''Port {ssh_port}
+ListenAddress 127.0.0.1
+HostKey {work}/host
+PidFile {work}/sshd.pid
+AuthorizedKeysFile {authorized}
+AuthenticationMethods publickey
+UsePAM no
+StrictModes no
+LogLevel ERROR
+''')
+    start(shutil.which('sshd') or '/usr/sbin/sshd', '-D', '-e', '-f', sshd_config)
+    ready((work / 'sshd.pid').exists)
+
+    def ssh(success=True):
+        result = subprocess.run(['ssh', '-F', '/dev/null', '-p', str(ssh_port),
+                                 '-o', 'BatchMode=yes', '-o', 'IdentityFile=none',
+                                 '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={known}',
+                                 '-o', 'GlobalKnownHostsFile=/dev/null', '127.0.0.1', 'true'],
+                                env=env, capture_output=True, text=True, timeout=15)
+        if success:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode == 255 and 'Permission denied' in result.stderr, result.stderr
+
+    ssh()
+    assert 'NOT revocation' in keys('remove', 'work')
+    ssh(False)
+    keys('add', 'work')
+    ssh()
+    login(bob)
+    ssh(False)
+    authorized.write_text(rsa + '\n')
+    ssh()
+    # Exercise stdin import and verify that multiple keys retain index order.
+    with tempfile.TemporaryDirectory(dir=work) as src:
+        private = Path(src) / 'existing'
+        imported = keygen(private, 'rsa')
+        subprocess.run([certssh, 'keys', 'import', 'personal', '-'], env=env,
+                       input=private.read_bytes(), check=True, stdout=subprocess.DEVNULL)
+    assert keys('public', 'personal').strip() == imported
+    offered = subprocess.check_output(['ssh-add', '-L'], env=env, text=True).splitlines()
+    assert [' '.join(line.split()[:2]) for line in offered] == [rsa, imported]
+    authorized.write_text(imported + '\n')
+    ssh()
+    print('PASS: fresh agent, SSH, remove/add and owner switch', flush=True)
+
+
+if __name__ == '__main__':
+    servers = {'openbao': os.getenv('BAO_BIN', 'bao'), 'vault': os.getenv('VAULT_BIN', 'vault')}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--backend', choices=servers)
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error('Run this test without Python optimization so assertions are enabled')
+    with tempfile.TemporaryDirectory() as build:
+        certssh = Path(build) / 'certssh'
+        subprocess.run(['go', 'build', '-o', certssh, './cmd/certssh'], cwd=ROOT, check=True)
+        for backend in [args.backend] if args.backend else servers:
+            with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+                exercise(backend, servers[backend], certssh, Path(temp), stack)

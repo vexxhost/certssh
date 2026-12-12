@@ -34,15 +34,17 @@ type Status struct {
 
 // ContextStatus describes one context.
 type ContextStatus struct {
-	Name         string         `json:"name"`
-	Backend      string         `json:"backend"`
-	Address      string         `json:"address,omitempty"`
-	Session      *SessionStatus `json:"session,omitempty"`
-	Key          string         `json:"key,omitempty"`
-	KeyStorage   string         `json:"key_storage,omitempty"`
-	Profiles     int            `json:"profiles"`
-	Certificates []CertStatus   `json:"certificates,omitempty"`
-	Denied       []DeniedStatus `json:"denied,omitempty"`
+	Name          string         `json:"name"`
+	Backend       string         `json:"backend"`
+	Address       string         `json:"address,omitempty"`
+	Session       *SessionStatus `json:"session,omitempty"`
+	Key           string         `json:"key,omitempty"`
+	KeyStorage    string         `json:"key_storage,omitempty"`
+	Profiles      int            `json:"profiles"`
+	Certificates  []CertStatus   `json:"certificates,omitempty"`
+	Denied        []DeniedStatus `json:"denied,omitempty"`
+	PersonalKeys  []string       `json:"personal_keys,omitempty"`
+	PersonalState string         `json:"personal_state,omitempty"`
 }
 
 // SessionStatus describes a context's session.
@@ -99,6 +101,13 @@ func (a *Agent) Status() Status {
 	now := a.now()
 	for _, cs := range contexts {
 		cst := ContextStatus{Name: cs.name, Backend: cs.cfg.BackendName(), Address: cs.cfg.Address, Profiles: len(cs.profiles)}
+		if !locked && cs == a.personalContext() {
+			set := a.personalKeys(cs, false)
+			cst.PersonalState = set.state
+			for _, key := range set.keys {
+				cst.PersonalKeys = append(cst.PersonalKeys, key.Name+" "+ssh.FingerprintSHA256(key.PublicKey))
+			}
+		}
 		cs.mu.Lock()
 		sess, err := cs.loadSessionLocked()
 		if err == nil {

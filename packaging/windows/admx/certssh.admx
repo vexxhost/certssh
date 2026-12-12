@@ -49,6 +49,16 @@
         <text id="WamMount" valueName="WamMount" required="true" />
       </elements>
     </policy>
+    <policy name="PersonalKeys" class="Machine"
+            displayName="$(string.PersonalKeys)" explainText="$(string.PersonalKeys_Help)"
+            presentation="$(presentation.PersonalKeys)" key="Software\Policies\VEXXHOST\certssh">
+      <parentCategory ref="certssh" />
+      <supportedOn ref="SUPPORTED_Windows11_23H2" />
+      <elements>
+        <text id="PersonalTransitMount" valueName="PersonalTransitMount" required="true" />
+        <text id="PersonalIndexMount" valueName="PersonalIndexMount" required="true" />
+      </elements>
+    </policy>
     <policy name="LoginOnDemand" class="Machine"
             displayName="$(string.LoginOnDemand)" explainText="$(string.LoginOnDemand_Help)"
             key="Software\Policies\VEXXHOST\certssh" valueName="LoginOnDemand">

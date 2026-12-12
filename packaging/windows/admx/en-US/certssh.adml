@@ -31,6 +31,14 @@ Tenant ID: the Entra ID tenant.
 Scope: the OpenBao application's scope, for example api://00000000-0000-0000-0000-000000000000/certssh.
 JWT mount: the OpenBao JWT auth mount that accepts these tokens, for example entra-wam.</string>
 
+      <string id="PersonalKeys">Personal SSH keys</string>
+      <string id="PersonalKeys_Help">Offer each signed-in user's own SSH keys for direct SSH connections while the managed context is active. Requires the server configured in "Certificate authority". Leave unconfigured to keep personal keys off in that context.
+
+Transit mount: where OpenBao or Vault signs with the user's keys, for example ssh-keys.
+KV v2 index mount: where the user's list of keys is stored, for example secret.
+
+Enter only mount paths. The server identifies the owner from the human login. Windows and browser logins for the same user must map to the same entity. Never enter private keys or tokens here.</string>
+
       <string id="LoginOnDemand">Log in when a host needs a certificate</string>
       <string id="LoginOnDemand_Help">When enabled, the agent logs in by itself (opening the browser if needed) when ssh connects to a recognized host and there is no usable session, so users never run certssh login.
 
@@ -68,6 +76,10 @@ All: every certificate the agent holds.</string>
         <textBox refId="WamTenantID"><label>Tenant ID:</label></textBox>
         <textBox refId="WamScope"><label>Scope:</label></textBox>
         <textBox refId="WamMount"><label>JWT mount:</label></textBox>
+      </presentation>
+      <presentation id="PersonalKeys">
+        <textBox refId="PersonalTransitMount"><label>Transit mount:</label></textBox>
+        <textBox refId="PersonalIndexMount"><label>KV v2 index mount:</label></textBox>
       </presentation>
       <presentation id="KeyStorage">
         <dropdownList refId="KeyStorage" noSort="true" defaultItem="0">Key storage:</dropdownList>

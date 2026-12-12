@@ -59,6 +59,48 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+func TestPersonalKeys(t *testing.T) {
+	c, file := layered(t, "", `
+contexts:
+  old: {address: https://bao.example.com}
+  personal:
+    backend: vault
+    address: https://vault.example.com
+    ca: {host: '-'}
+    personal_keys: {transit_mount: team/ssh-keys, index_mount: secret}
+`)
+	c.Current = "personal"
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := c.Contexts[c.Current]
+	want := PersonalKeys{TransitMount: "team/ssh-keys", IndexMount: "secret"}
+	if ctx.HostCA() != "-" || ctx.PersonalKeys == nil || *ctx.PersonalKeys != want || c.Contexts["old"].PersonalKeys != nil {
+		t.Fatalf("unexpected personal key settings: %+v", ctx.PersonalKeys)
+	}
+}
+
+func TestInvalidPersonalKeys(t *testing.T) {
+	ctx := &Context{Address: "https://bao.example.com"}
+	for _, mount := range []string{"", " ", "/root", "team/", "a//b", "..", "team/../other", "%2e%2e", "a?x", `team\keys`} {
+		for _, keys := range []PersonalKeys{{mount, "secret"}, {"ssh-keys", mount}} {
+			ctx.PersonalKeys = &keys
+			if err := ctx.validate(); err == nil {
+				t.Errorf("accepted %+v", keys)
+			}
+		}
+	}
+	ctx.Backend, ctx.Local = "local", &Local{UserCAKey: "ca"}
+	ctx.PersonalKeys = &PersonalKeys{TransitMount: "ssh-keys", IndexMount: "secret"}
+	if err := ctx.validate(); err == nil {
+		t.Fatal("accepted personal keys on the local backend")
+	}
+}
+
 func TestSaveSkipsUnchangedAndRefusesNixStore(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("relies on Unix directory modes and symlinks")
