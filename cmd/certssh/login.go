@@ -46,6 +46,23 @@ func cmdLogin(g *globals, args []string) error {
 		noBrowser     = fs.Bool("no-browser", false, "print the login URL instead of opening a browser")
 		noTrust       = fs.Bool("no-trust", false, "do not install the host CA in ~/.ssh/known_hosts")
 	)
+	var delegated *config.PersonalKeys
+	fs.Func("delegated-keys", "delegated key mounts for -as agent: `transit_mount,index_mount` (requires -key-owner-field)", func(value string) error {
+		transit, index, ok := strings.Cut(value, ",")
+		if !ok || transit == "" || index == "" || strings.Contains(index, ",") {
+			return errors.New("expected transit_mount,index_mount")
+		}
+		delegated = &config.PersonalKeys{TransitMount: transit, IndexMount: index}
+		return nil
+	})
+	var ownerField string
+	fs.Func("key-owner-field", "token metadata `field` for -delegated-keys (for example oid)", func(value string) error {
+		if value == "" {
+			return errors.New("expected a token metadata field name")
+		}
+		ownerField = value
+		return nil
+	})
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -55,6 +72,17 @@ func cmdLogin(g *globals, args []string) error {
 	}
 	if *persona != config.PersonaHuman && *persona != config.PersonaAgent {
 		return fmt.Errorf("-as must be %s or %s", config.PersonaHuman, config.PersonaAgent)
+	}
+	if delegated != nil {
+		if *persona != config.PersonaAgent {
+			return errors.New("-delegated-keys requires -as agent")
+		}
+		if ownerField == "" {
+			return errors.New("-delegated-keys requires -key-owner-field")
+		}
+		delegated.Owner = config.KeyOwner{Source: config.OwnerTokenMetadata, Field: ownerField}
+	} else if ownerField != "" {
+		return errors.New("-key-owner-field requires -delegated-keys")
 	}
 
 	cfg, err := g.load()
@@ -74,7 +102,8 @@ func cmdLogin(g *globals, args []string) error {
 		name = u.Hostname()
 	}
 	if name == "" {
-		name = cfg.Current
+		// A single saved context is current even without an explicit current field.
+		name, _, _ = cfg.Resolve("")
 	}
 	if name == "" {
 		return errors.New("give the CA's address: certssh login https://openbao.example.com")
@@ -104,6 +133,9 @@ func cmdLogin(g *globals, args []string) error {
 	set(&ctx.CA.User, *userCA)
 	set(&ctx.CA.Host, *hostCA)
 	set(&ctx.PrincipalsExtension, *principalsExt)
+	if delegated != nil {
+		ctx.DelegatedKeys = delegated
+	}
 	if *profiles != "" {
 		ctx.Profiles = config.Profiles{Source: "file", Path: *profiles}
 	}
@@ -144,6 +176,9 @@ func cmdLogin(g *globals, args []string) error {
 	}
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *persona == config.PersonaAgent && ctx.DelegatedKeys != nil {
+		fmt.Fprintf(g.errOut, "Delegated access: the agent and anyone with its token can sign arbitrary data with all your keys in %s, including hidden keys and keys added later, until the token expires.\n\n", ctx.DelegatedKeys.TransitMount)
+	}
 	sess, err := b.Login(sigCtx, *persona, backend.LoginOptions{
 		Token: *token, Out: g.errOut, OpenURL: browser.Open, NoBrowser: *noBrowser,
 	})
@@ -167,6 +202,13 @@ func cmdLogin(g *globals, args []string) error {
 	}
 	reportAgent(g, cfg)
 	return nil
+}
+
+func loginHint(c *config.Context, s *backend.Session) string {
+	if c.DelegatedKeys != nil && ((s == nil && c.PersonalKeys == nil) || (s != nil && s.Persona == config.PersonaAgent)) {
+		return "certssh login -as agent -no-browser"
+	}
+	return "certssh login"
 }
 
 func expiry(s *backend.Session) string {

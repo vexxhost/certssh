@@ -12,6 +12,7 @@ import (
 type admxElement struct {
 	ID        string `xml:"id,attr"`
 	ValueName string `xml:"valueName,attr"`
+	Required  bool   `xml:"required,attr"`
 }
 
 type admx struct {
@@ -71,6 +72,9 @@ func TestADMXMatchesThePolicyReader(t *testing.T) {
 		elements := append(append([]admxElement{}, p.Text...), p.Enum...)
 		for _, e := range elements {
 			written[e.ValueName] = true
+			if e.ValueName == policyOwnerField && (p.Name != "PersonalKeys" || e.Required) {
+				t.Errorf("%s must be optional within PersonalKeys", e.ValueName)
+			}
 			ref := strings.TrimSuffix(strings.TrimPrefix(p.Presentation, "$(presentation."), ")")
 			if !strings.Contains(presentations[ref], `refId="`+e.ID+`"`) {
 				t.Errorf("policy %s: element %s has no control in presentation %q", p.Name, e.ID, ref)

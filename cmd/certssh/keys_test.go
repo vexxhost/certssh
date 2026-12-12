@@ -32,6 +32,7 @@ func TestKeysUsage(t *testing.T) {
 		want string
 	}{
 		{[]string{"list", "-context", "other"}, "not defined"},
+		{[]string{"owner", "other"}, "wrong number"},
 		{[]string{"add", "../other"}, "key names"},
 		{[]string{"remove"}, "wrong number"},
 		{[]string{"generate", "work", "-type", "rsa-1024"}, "-type must be"},
@@ -78,6 +79,69 @@ contexts:
 		err := run([]string{"keys", "import", "work", filepath.Join(dir, "missing")}, io.Discard, io.Discard)
 		if err == nil || !strings.Contains(err.Error(), "certssh login") {
 			t.Fatalf("keys import with %s session in %s: %v", s.Persona, s.Context, err)
+		}
+	}
+}
+
+func TestKeysRequireOwnPersonaMounts(t *testing.T) {
+	t.Setenv("CERTSSH_CONFIG_DIR", t.TempDir())
+	t.Setenv("CERTSSH_CONFIG", config.DefaultPath())
+	t.Setenv("CERTSSH_SYSTEM_CONFIG", "")
+	store := (&globals{}).store()
+	for _, tc := range []struct{ persona, configured, want string }{
+		{config.PersonaAgent, "personal_keys", "delegated_keys"},
+		{config.PersonaHuman, "delegated_keys", "personal_keys"},
+		{"unknown", "delegated_keys", "unknown session persona"},
+	} {
+		cfg := "contexts:\n  example:\n    address: https://example.invalid\n    " + tc.configured + ": {transit_mount: ssh-keys-v2, index_mount: index-v2, owner: {source: token_metadata, field: oid}}\n"
+		if err := os.WriteFile(config.DefaultPath(), []byte(cfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Save(&backend.Session{Context: "example", Persona: tc.persona, Token: "sensitive"}); err != nil {
+			t.Fatal(err)
+		}
+		err := run([]string{"keys", "list"}, io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s listing with %s: %v", tc.persona, tc.configured, err)
+		}
+	}
+}
+
+func TestDelegatedKeysDenyManagement(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CERTSSH_CONFIG_DIR", dir)
+	t.Setenv("CERTSSH_CONFIG", config.DefaultPath())
+	t.Setenv("CERTSSH_SYSTEM_CONFIG", "")
+	if err := os.WriteFile(config.DefaultPath(), []byte(`contexts:
+  example:
+    address: https://example.invalid
+    personal_keys: {transit_mount: ssh-keys, index_mount: secret}
+    delegated_keys: {transit_mount: ssh-keys-v2, index_mount: index-v2, owner: {source: token_metadata, field: oid}}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := (&globals{}).store()
+	s := &backend.Session{Context: "example", Persona: config.PersonaAgent, Token: "sensitive"}
+	if err := store.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "work"}, {"remove", "work"}, {"generate", "work"}, {"import", "work", filepath.Join(dir, "missing")},
+	} {
+		var out bytes.Buffer
+		err := run(append([]string{"keys"}, args...), &out, &out)
+		if err == nil || !strings.Contains(err.Error(), "human session") || out.Len() != 0 {
+			t.Fatalf("agent keys %v: %v, %s", args, err, out.String())
+		}
+	}
+	s.ExpiresAt = time.Now().Add(-time.Hour)
+	if err := store.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"list"}, {"public", "work"}, {"owner"}} {
+		err := run(append([]string{"keys"}, args...), io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "certssh login -as agent") {
+			t.Fatalf("expired agent keys %v: %v", args, err)
 		}
 	}
 }

@@ -87,21 +87,33 @@ certificates only. Hosts it does not recognise see your own keys first.
 
 ### Personal keys in OpenBao or Vault
 
-For hosts that accept ordinary SSH public keys, you can generate a key in
-Transit or import one from 1Password or a file. Enable `personal_keys` in
-your current context, then use your usual human login. No SSH CA is required.
+For hosts that accept ordinary SSH public keys, generate a key in Transit
+or import one from 1Password or a file. After an administrator [sets up
+ownership](docs/key-ownership.md), [enable personal keys](docs/personal-keys.md)
+in your current context. No SSH CA is required.
 
 ```sh
 certssh login
+certssh keys owner          # verify the same owner across login methods
 certssh keys generate work
 certssh keys public work    # register this public key with the host or service
 ssh user@host.example.com
 ```
 
 The agent offers these keys automatically for direct OpenSSH 8.9+ connections.
-Transit signs each login; the private key stays there across logouts. See
-[Personal keys](docs/personal-keys.md) for setup, import, key selection and
-revocation.
+Transit signs each login; the private key stays there across logouts.
+Existing human configurations still use the backend entity ID. See
+[migration](docs/personal-keys.md#migrate-from-entity-ids) before switching
+to an identity provider claim.
+
+### Delegate your keys to another machine
+
+With claim ownership, a separate OpenBao role lets you approve a login in
+your browser for up to 30 minutes. Ordinary agent logins have no personal
+key access by default. A delegated token can sign arbitrary data with **all
+your keys** in those mounts, including hidden and newly created keys. It
+can't manage them. See [Delegated keys](docs/delegated-keys.md) for the
+standalone download, approval and revocation steps.
 
 ## Install
 
@@ -430,7 +442,8 @@ To revoke certificates before they expire, see
   remove or lock keys unless `allow_forwarded` is set.
 - certssh requests exactly the principal a host needs and never sets
   `key_id` or critical options; what is allowed is up to the CA's policy.
-- Every signing is logged by the agent with the host it was for.
+- The agent logs signing requests it handles. Direct calls to Transit bypass
+  the agent; use backend audit logs to track those requests.
 
 ## Development
 

@@ -63,7 +63,7 @@ func (a *Agent) refreshGroups(cs *contextState, host string) bool {
 	}
 	now := a.now()
 	cs.mu.Lock()
-	if cs.session == nil || cs.session.Persona == config.PersonaAgent ||
+	if cs.session == nil || !cs.canLoginAsHuman(cs.session) ||
 		now.Sub(cs.session.IssuedAt) < time.Minute || now.Sub(cs.groupsRefreshed) < refreshEvery {
 		cs.mu.Unlock()
 		return false
@@ -80,6 +80,15 @@ func (a *Agent) refreshGroups(cs *contextState, host string) bool {
 	return true
 }
 
+// A missing session in a context with delegation requires an explicit choice
+// of persona. Never turn a logged-out agent into a human login.
+func (cs *contextState) canLoginAsHuman(sess *backend.Session) bool {
+	if sess == nil {
+		return cs.cfg.DelegatedKeys == nil
+	}
+	return sess.Persona == config.PersonaHuman || (sess.Persona == "" && cs.cfg.DelegatedKeys == nil)
+}
+
 // loginOnDemand logs in to the context through the browser, one login at a
 // time, and reports whether a new session is ready.
 func (a *Agent) loginOnDemand(cs *contextState, host string) bool {
@@ -90,7 +99,7 @@ func (a *Agent) loginOnDemand(cs *contextState, host string) bool {
 	cs.mu.Lock()
 	// Unattended agents log in with -as agent, which needs a person to
 	// approve it; only people's sessions are renewed this way.
-	if cs.session != nil && cs.session.Persona == config.PersonaAgent {
+	if !cs.canLoginAsHuman(cs.session) {
 		cs.mu.Unlock()
 		return false
 	}
@@ -152,6 +161,17 @@ func (a *Agent) newSession(ctx context.Context, cs *contextState, opts backend.L
 		return nil, err
 	}
 	sess.Context = cs.name
+	// A person may have approved a delegated login while the browser or
+	// Windows was open. Don't overwrite it with our implicit human session.
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	current, err := cs.store.Load(cs.name)
+	if err != nil && !errors.Is(err, session.ErrNoSession) {
+		return nil, err
+	}
+	if !cs.canLoginAsHuman(current) {
+		return nil, errors.New("session changed during login")
+	}
 	return sess, cs.store.Save(sess)
 }
 

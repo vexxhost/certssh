@@ -26,13 +26,13 @@ func (a *Agent) personalContext() *contextState {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	name, cfg, err := a.cfg.Resolve("")
-	if err != nil || cfg.PersonalKeys == nil {
+	if err != nil || (cfg.PersonalKeys == nil && cfg.DelegatedKeys == nil) {
 		return nil
 	}
 	return a.contexts[name]
 }
 
-// Personal keys follow the active human session only. Passive queries must
+// Personal keys follow the active session's configured mounts. Passive queries must
 // never launch a browser, or even initiate a silent Windows login.
 func (a *Agent) personalKeys(cs *contextState, direct bool) *personalSet {
 	v, _, _ := cs.personalRefresh.Do("list", func() (any, error) {
@@ -50,9 +50,10 @@ func (a *Agent) refreshPersonal(cs *contextState, direct bool) *personalSet {
 	now := a.now()
 	cs.mu.Lock()
 	sess, err := cs.loadSessionLocked()
-	if err != nil || sess.Expired(now) || sess.Persona != config.PersonaHuman {
+	if err != nil || sess.Expired(now) || cs.cfg.KeysFor(sess.Persona) == nil {
 		cs.personal = nil
-		silent := direct && cfg.Agent.OnDemand() && cs.cfg.LoginFor(config.PersonaHuman).Method == "wam" &&
+		silent := direct && cs.cfg.PersonalKeys != nil && cs.canLoginAsHuman(sess) &&
+			cfg.Agent.OnDemand() && cs.cfg.LoginFor(config.PersonaHuman).Method == "wam" &&
 			(errors.Is(err, session.ErrNoSession) || (err == nil && sess.Persona == config.PersonaHuman && sess.Expired(now))) &&
 			cs.login == nil && now.Sub(cs.personalLoginAt) >= loginCooldown
 		if silent {
@@ -67,6 +68,9 @@ func (a *Agent) refreshPersonal(cs *contextState, direct bool) *personalSet {
 			}
 			a.log.Warn("personal keys require certssh login", "context", cs.name)
 		}
+		if cs.cfg.DelegatedKeys != nil {
+			return &personalSet{state: "requires login"}
+		}
 		return &personalSet{state: "requires human login"}
 	}
 	if cached := cs.personal; cached != nil && now.Before(cached.until) {
@@ -79,15 +83,12 @@ func (a *Agent) refreshPersonal(cs *contextState, direct bool) *personalSet {
 
 	ctx, cancel := context.WithTimeout(context.Background(), signTimeout)
 	defer cancel()
-	if sess.NeedsRenewal(now) {
+	if cs.needsRenewal(sess, now) {
 		if renewed, err := cs.backend.Renew(ctx, sess); err == nil {
-			cs.mu.Lock()
-			if current, err := cs.loadSessionLocked(); err == nil && current == sess && cs.personal == pending {
-				if cs.store.Save(renewed) == nil {
-					sess = renewed
-				}
+			sess = cs.saveRenewal(sess, renewed, pending)
+			if sess == nil {
+				return &personalSet{state: "session changed"}
 			}
-			cs.mu.Unlock()
 		}
 	}
 	keys, err := provider.PersonalKeys(ctx, sess)
@@ -158,7 +159,10 @@ func (cs *contextState) personalSession(set *personalSet, now time.Time) (*backe
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	sess, err := cs.loadSessionLocked()
-	if err != nil || sess.Expired(now) || sess.Persona != config.PersonaHuman || cs.personal != set || !now.Before(set.until) {
+	if err != nil || sess.Expired(now) || cs.cfg.KeysFor(sess.Persona) == nil || cs.personal != set || !now.Before(set.until) {
+		if cs.personal == set {
+			cs.personal = nil
+		}
 		return nil, errStalePersonal
 	}
 	return sess, nil

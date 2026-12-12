@@ -74,7 +74,7 @@ func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, 
 	if err != nil {
 		return zero, err
 	}
-	path := b.transitPath(owner, name)
+	path := b.transitPath(s, owner, name)
 	params := map[string]any{"type": keyType, "exportable": false, "allow_plaintext_backup": false}
 	var expected ssh.PublicKey
 	if private != nil {
@@ -133,7 +133,7 @@ func (b *Backend) keyOwner(ctx context.Context, s *backend.Session, name string)
 	if !backend.ValidKeyName(name) {
 		return "", fmt.Errorf("invalid personal key name %q", name)
 	}
-	return b.personalOwner(ctx, s)
+	return b.managementOwner(ctx, s)
 }
 
 // AddPersonal enrolls an existing key in the session owner's index.
@@ -190,7 +190,7 @@ func (b *Backend) changeIndex(ctx context.Context, s *backend.Session, owner, na
 			}
 			names = slices.Delete(names, i, i+1)
 		}
-		_, err = c.Logical().WriteWithContext(ctx, b.indexPath(owner), map[string]any{
+		_, err = c.Logical().WriteWithContext(ctx, b.indexPath(s, owner), map[string]any{
 			"options": map[string]int{"cas": version},
 			"data":    map[string]any{"version": 1, "keys": names},
 		})

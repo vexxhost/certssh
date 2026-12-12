@@ -173,11 +173,11 @@ Applications > App registrations**:
 4. **In OpenBao**, add a JWT auth mount (for example `entra-wam`):
    - `oidc_discovery_url` and `bound_issuer`:
      `https://login.microsoftonline.com/<tenant ID>/v2.0`.
-   - A role with `bound_audiences` = the OpenBao app ID,
-     `bound_claims` = `{"azp": ["<certssh app ID>"]}`,
-     `user_claim=preferred_username` and `groups_claim=groups`, and group
-     aliases mapping the same groups to the same policies as the `entra`
-     mount.
+   - A default JWT role with `bound_audiences` = the OpenBao app ID,
+     `bound_claims` = `{"azp": ["<certssh app ID>"], "tid": "<tenant ID>", "scp": "certssh"}`,
+     `user_claim=oid` and `groups_claim=groups`. Map the same groups to the
+     same certificate policies as the `entra` mount. For personal keys,
+     also apply the claim mapping and mount-specific policy in step 5.
 5. **Check on a device** joined to Entra ID, without logging in:
 
    ```powershell
@@ -193,7 +193,7 @@ Applications > App registrations**:
    browser login from **Certificate authority** stays as the fallback. After
    the next sign-in, `certssh logout` followed by any `ssh` logs in through
    Windows with no browser, and `certssh status` shows a session from the
-   JWT mount (for example `entra-wam-alice@example.com`).
+   JWT mount (for example `entra-wam-<object ID>`).
 7. **Conditional Access:** point the policy from step 3 at the OpenBao app as
    the resource, so it applies to tokens from Windows as well as browser
    sign-ins.
@@ -207,27 +207,32 @@ keys, including to hosts without a profile. The agent won't use personal
 keys to sign Git commits or through a forwarded agent. Git over SSH works
 with Windows OpenSSH 8.9 or later.
 
-Before enabling the policy:
+This policy configures human access only. Upgrade clients and templates to
+v0.8.0 or later before configuring claim ownership.
 
-1. On the OpenBao or Vault server in **Certificate authority**, enable a
-   Transit mount (for example `ssh-keys`) and a KV v2 mount (`secret`). Adapt
-   [the example policy](../examples/personal.hcl) to those paths. Grant it
-   only to human logins. Each user needs access to their own index and
-   Transit keys, with no permission to list other users' keys. Keep these
-   permissions off unattended agent roles.
-2. If using Windows sign-in, link each person's WAM JWT and browser OIDC
-   **entity aliases** to the same backend entity before enrolling keys.
-   Matching groups or usernames alone do not do this: the mounts have
-   different accessors. Verify that `auth/token/lookup-self` returns the
-   same nonempty `entity_id` for both login methods for that person, and a
-   different ID for each other person. Otherwise switching login methods
-   can switch key collections.
-3. In the profile from step 2, enable **Personal SSH keys**. Enter `ssh-keys`
-   for **Transit mount** and `secret` for **KV v2 index mount**, or your own
-   mount paths without leading or trailing slashes. These are the `REG_SZ`
-   values `PersonalTransitMount` and `PersonalIndexMount` under the existing
-   policy key. Do not include `/data`, an entity ID, key material or tokens.
-   **Where the SSH key is kept** still applies to certificate keys only.
+1. On the server in **Certificate authority**, [set up dedicated key mounts
+   and human ACLs](key-ownership.md). Use separate entities for WAM and
+   browser fallback. Pin both mounts to the same tenant and require `oid`
+   in both access and ID tokens. On every role set `user_claim=oid` and
+   `claim_mappings={"oid":"oid"}`. Use fresh auth mounts if existing roles
+   use a different alias name.
+2. Intune uses each mount's `default_role`. Bind the eligible group on both
+   roles, keeping the WAM checks from step 4. Give each its own human policy
+   rendered with that mount's accessor. Never grant `certssh-delegated`.
+3. In the profile from step 2 enable **Personal SSH keys** and set these
+   `REG_SZ` values under the existing policy key:
+
+   | Setting | Registry value | Example |
+   | --- | --- | --- |
+   | Transit mount | `PersonalTransitMount` | `ssh-keys-v2` |
+   | KV v2 index mount | `PersonalIndexMount` | `certssh-index-v2` |
+   | Owner field (optional) | `PersonalOwnerField` | `oid` |
+
+Use mount paths without leading or trailing slashes or `/data`. Enter the
+field name, never a user's ID. Blank keeps the human `entity_id` default;
+see [migration](personal-keys.md#migrate-from-entity-ids) before changing
+existing deployments. **Where the SSH key is kept** affects certificate
+keys only.
 
 For deployments using the system file instead, set `personal_keys` inside
 the context. A deployment without an SSH CA can disable host CA trust there:
@@ -237,9 +242,12 @@ current: openbao.example.com
 contexts:
   openbao.example.com:
     address: https://openbao.example.com
-    login: {human: {mount: entra}}
+    login: {human: {mount: entra, role: keys}}
     ca: {host: '-'}
-    personal_keys: {transit_mount: ssh-keys, index_mount: secret}
+    personal_keys:
+      transit_mount: ssh-keys-v2
+      index_mount: certssh-index-v2
+      owner: {source: token_metadata, field: oid}
 ```
 
 ### Pilot with two Windows users
@@ -250,6 +258,7 @@ managed current context and Alice's pipe. Enroll a test key:
 
 ```powershell
 certssh login
+certssh keys owner
 certssh keys generate pilot
 certssh keys list
 certssh keys public pilot
@@ -270,7 +279,8 @@ ssh-add -L
 3. With WAM enabled, run `certssh logout` and verify Alice can reconnect
    directly when silent login is allowed. If interaction is required, run
    `certssh login` explicitly. Verify browser fallback returns the same
-   fingerprint. Personal keys alone never trigger a browser prompt on SSH.
+   `certssh keys owner` UUID and fingerprint. Personal keys alone never
+   trigger a browser prompt on SSH.
 4. Run `certssh keys remove pilot` and check `ssh-add -l` again. Removal
    hides the key from the index; **it is not revocation**. Run
    `certssh keys add pilot` to restore it. Remove the key from the test account

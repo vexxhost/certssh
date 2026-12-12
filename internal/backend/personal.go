@@ -25,6 +25,7 @@ type PersonalSigner interface {
 // PersonalKeys adds owner operations used by the CLI, never by the agent socket.
 type PersonalKeys interface {
 	PersonalSigner
+	PersonalOwner(context.Context, *Session) (string, error)
 	ImportPersonal(ctx context.Context, s *Session, name string, privateKey any) (PersonalKey, error)
 	GeneratePersonal(ctx context.Context, s *Session, name, keyType string) (PersonalKey, error)
 	AddPersonal(ctx context.Context, s *Session, name string) (PersonalKey, error)

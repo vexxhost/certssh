@@ -242,6 +242,54 @@ func TestPersonalOwner(t *testing.T) {
 	}
 }
 
+func TestClaimOwner(t *testing.T) {
+	const owner = "12345678-1234-1234-1234-123456789abc"
+	const policy = "certssh-delegated"
+	for _, test := range []struct {
+		name, persona, claim, grant string
+		ttl, maxTTL                 int
+		ok                          bool
+	}{
+		{"human", "human", owner, "default", 3600, 0, true},
+		{"delegated", "agent", owner, policy, 1799, 1800, true},
+		{"identity grant alone", "agent", owner, "default", 900, 1800, false},
+		{"token used as human", "human", owner, policy, 900, 1800, false},
+		{"expired", "agent", owner, policy, 0, 1800, false},
+		{"no hard limit", "agent", owner, policy, 600, 0, false},
+		{"long lease", "agent", owner, policy, 600, 3600, false},
+		{"missing claim", "human", "", "default", 3600, 0, false},
+		{"owner prefix", "agent", "12345678", policy, 600, 1800, false},
+		{"invalid claim", "agent", "../other", policy, 600, 1800, false},
+		{"zero owner", "human", "00000000-0000-0000-0000-000000000000", "default", 3600, 0, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/auth/token/lookup-self" {
+					t.Errorf("unexpected call %s", r.URL.Path)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+					"policies": []string{test.grant}, "identity_policies": []string{policy}, "entity_id": "must-not-be-used",
+					"meta": map[string]string{"stable_id": test.claim}, "ttl": test.ttl, "explicit_max_ttl": test.maxTTL,
+				}})
+			}))
+			defer srv.Close()
+			mounts := &config.PersonalKeys{TransitMount: "ssh", IndexMount: "kv", Owner: config.KeyOwner{Source: config.OwnerTokenMetadata, Field: "stable_id"}}
+			b, err := New("test", &config.Context{Address: srv.URL, DelegatedKeys: mounts, PersonalKeys: mounts})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &backend.Session{Context: "test", Persona: test.persona, Token: "test", Policies: []string{policy}}
+			got, err := b.PersonalOwner(t.Context(), s)
+			if test.ok && (err != nil || got != owner) || !test.ok && (!errors.Is(err, backend.ErrDenied) || got != "") {
+				t.Fatalf("owner=%q error=%v", got, err)
+			}
+			if _, err := b.managementOwner(t.Context(), s); test.persona == "agent" && !errors.Is(err, backend.ErrDenied) {
+				t.Fatal("agent granted management access")
+			}
+		})
+	}
+}
+
 func TestSignPersonalRejectsInvalidResponse(t *testing.T) {
 	pub, private, _ := ed25519.GenerateKey(rand.Reader)
 	pk, _ := ssh.NewPublicKey(pub)
