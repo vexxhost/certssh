@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/vexxhost/certssh/internal/config"
 )
@@ -20,6 +23,7 @@ func TestDelegatedLogin(t *testing.T) {
 	t.Setenv("CERTSSH_SYSTEM_CONFIG", "")
 	t.Setenv("CERTSSH_CONFIG", config.DefaultPath())
 	t.Setenv("HOME", dir)
+	var ttl, renewals atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/auth/agents/oidc/auth_url":
@@ -29,18 +33,29 @@ func TestDelegatedLogin(t *testing.T) {
 			}
 			_, _ = io.WriteString(w, `{"data":{"auth_url":"https://example.invalid/approve","state":"pending","poll_interval":"1"}}`)
 		case "/v1/auth/agents/oidc/poll":
-			_, _ = io.WriteString(w, `{"auth":{"client_token":"test-secret"}}`)
+			ttl.Store(1800)
+			_, _ = io.WriteString(w, `{"auth":{"client_token":"test-secret","renewable":true,"lease_duration":1800}}`)
+		case "/v1/auth/token/renew-self":
+			var body struct{ Increment int }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Increment != 86400 || r.Header.Get("X-Vault-Token") != "test-secret" {
+				t.Error("expected a 24h renewal of the new OIDC token")
+			}
+			renewals.Add(1)
+			ttl.Store(86390) // Ten seconds of the hard lifetime already elapsed.
+			_, _ = io.WriteString(w, `{"auth":{"client_token":"test-secret","renewable":true,"lease_duration":86390}}`)
 		case "/v1/auth/token/lookup-self":
-			_, _ = io.WriteString(w, `{"data":{"ttl":1800,"explicit_max_ttl":1800,"display_name":"alice","policies":["certssh-delegated"],
-				"entity_id":"12345678-1234-1234-1234-123456789abc","meta":{"oid":"98765432-1234-1234-1234-123456789abc"}}}`)
+			_, _ = fmt.Fprintf(w, `{"data":{"ttl":%d,"renewable":true,"explicit_max_ttl":86400,"display_name":"alice","policies":["certssh-delegated"],
+				"entity_id":"12345678-1234-1234-1234-123456789abc","meta":{"oid":"98765432-1234-1234-1234-123456789abc"}}}`, ttl.Load())
+		case "/v1/auth/token/revoke-self":
+			http.Error(w, `{"errors":["denied test-secret"]}`, http.StatusForbidden)
 		default:
 			t.Errorf("unexpected request: %s", r.URL.Path)
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
-	for _, args := range [][]string{
-		{"login", "-as", "agent", "-mount", "agents", "-callback", "direct", "-role", "keys", "-delegated-keys", "team/ssh-keys-v2,index-v2", "-key-owner-field", "oid", "-no-browser", "-no-trust", srv.URL},
+	for i, args := range [][]string{
+		{"login", "-context", "team", "-as", "agent", "-mount", "agents", "-callback", "direct", "-role", "keys", "-delegated-keys", "team/ssh-keys-v2,index-v2", "-key-owner-field", "oid", "-no-browser", "-no-trust", srv.URL, "-ttl", "24h"},
 		{"login", "-as", "agent", "-no-browser", "-no-trust"},
 	} {
 		var output bytes.Buffer
@@ -51,6 +66,28 @@ func TestDelegatedLogin(t *testing.T) {
 		if !found || !strings.Contains(notice, "sign arbitrary data") || !strings.Contains(notice, "all your keys") ||
 			!strings.Contains(notice, "hidden") || !strings.Contains(notice, "added later") || strings.Contains(output.String(), "test-secret") {
 			t.Fatalf("unexpected login output: %s", output.String())
+		}
+		if renewals.Load() != 1 || !strings.Contains(notice, "renewable token") || strings.Contains(notice, "Requested session TTL: 24h") != (i == 0) {
+			t.Fatalf("login %d: %d renewals, notice %q", i, renewals.Load(), notice)
+		}
+		s, err := (&globals{}).store().Load("team")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(output.String(), "shorter lease than requested") != (i == 0) {
+			t.Fatalf("unexpected lease warning: %s", output.String())
+		}
+		want := []time.Duration{24*time.Hour - 10*time.Second, 30 * time.Minute}[i]
+		if left := time.Until(s.ExpiresAt); s.Renewable || left > want || left < want-5*time.Second {
+			t.Fatalf("login %d: remaining TTL %s, want about %s", i, left, want)
+		}
+		var status bytes.Buffer
+		if err := run([]string{"status"}, &status, &status); err != nil {
+			t.Fatal(err)
+		}
+		expiry := s.ExpiresAt.Local().Format("Jan 2 15:04:05 MST")
+		if !strings.Contains(status.String(), expiry) || !strings.Contains(output.String(), expiry) {
+			t.Fatalf("missing actual expiry %s in login or status output", expiry)
 		}
 	}
 	cfg, err := config.Load("")
@@ -74,6 +111,104 @@ func TestDelegatedLogin(t *testing.T) {
 	}
 	if err := run([]string{"login", "-as", "agent", "-key-owner-field", "other"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "requires -delegated-keys") {
 		t.Fatalf("standalone owner override on saved context: %v", err)
+	}
+	var warning bytes.Buffer
+	if err := run([]string{"logout"}, io.Discard, &warning); err != nil || !strings.Contains(warning.String(), "could not confirm revocation") || strings.Contains(warning.String(), "test-secret") {
+		t.Fatalf("logout after denied revocation: %v, %q", err, warning.String())
+	}
+}
+
+func TestLoginTTLValidation(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CERTSSH_CONFIG_DIR", dir)
+	t.Setenv("CERTSSH_CONFIG", config.DefaultPath())
+	t.Setenv("CERTSSH_SYSTEM_CONFIG", "")
+	for _, value := range []string{"", "0", "0s", "-1h", "1", "500ms", "10s", "12.5s", "2147483648s", "999999999999h"} {
+		err := run([]string{"login", "-as", "agent", "-ttl=" + value}, io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "-ttl") {
+			t.Errorf("-ttl=%q: %v", value, err)
+		}
+	}
+	if err := os.WriteFile(config.DefaultPath(), []byte(`contexts:
+  saved:
+    address: https://example.invalid
+    login: {agent: {method: token}}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flags := range [][]string{
+		{}, {"-as", "human"}, {"-as", "agent"}, // saved token method
+		{"-as", "agent", "-method", "oidc", "-token", "provided"},
+		{"-as", "agent", "-method", "oidc", "-backend", "vault"},
+		{"-as", "agent", "-method", "oidc", "-backend", "local"},
+	} {
+		err := run(append([]string{"login", "-ttl", "3h30m", "-no-browser"}, flags...), io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "-ttl requires") {
+			t.Errorf("%v: %v", flags, err)
+		}
+	}
+}
+
+func TestLoginSaveFailureRevokesOnlyNewOIDCTokens(t *testing.T) {
+	for _, tc := range []struct {
+		method     string
+		failConfig bool
+	}{
+		{"oidc", true}, {"oidc", false}, {"token", false},
+	} {
+		t.Run(fmt.Sprintf("%s/failConfig=%t", tc.method, tc.failConfig), func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("CERTSSH_CONFIG_DIR", dir)
+			t.Setenv("CERTSSH_CONFIG", config.DefaultPath())
+			t.Setenv("CERTSSH_SYSTEM_CONFIG", "")
+			t.Setenv("BAO_TOKEN", "provided")
+			if !tc.failConfig {
+				if err := os.WriteFile(filepath.Join(dir, "sessions"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var revoked atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/auth/oidc/oidc/auth_url":
+					_, _ = io.WriteString(w, `{"data":{"auth_url":"https://example.invalid/approve","state":"pending","poll_interval":"1"}}`)
+				case "/v1/auth/oidc/oidc/poll":
+					_, _ = io.WriteString(w, `{"auth":{"client_token":"new-token"}}`)
+				case "/v1/auth/token/lookup-self":
+					if tc.failConfig {
+						// Block the atomic config rename after config.Load has succeeded.
+						if err := os.MkdirAll(config.DefaultPath(), 0700); err != nil {
+							t.Error(err)
+						}
+					}
+					_, _ = io.WriteString(w, `{"data":{"ttl":1800,"explicit_max_ttl":86400}}`)
+				case "/v1/auth/token/revoke-self":
+					if r.Header.Get("X-Vault-Token") != "new-token" {
+						t.Error("wrong token revoked")
+					}
+					revoked.Add(1)
+					if tc.failConfig {
+						http.Error(w, "could not revoke new-token", http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected request: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			err := run([]string{"login", "-as", "agent", "-method", tc.method, "-no-browser", "-no-trust", srv.URL}, io.Discard, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), dir) {
+				t.Fatalf("expected a persistence error, got %v", err)
+			}
+			if strings.Contains(err.Error(), "failed to revoke") != tc.failConfig || strings.Contains(err.Error(), "new-token") {
+				t.Fatalf("unexpected cleanup error: %v", err)
+			}
+			if got := revoked.Load(); (tc.method == "oidc" && got != 1) || (tc.method == "token" && got != 0) {
+				t.Fatalf("unexpected revocations: %d", got)
+			}
+		})
 	}
 }
 

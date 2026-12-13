@@ -46,6 +46,18 @@ func cmdLogin(g *globals, args []string) error {
 		noBrowser     = fs.Bool("no-browser", false, "print the login URL instead of opening a browser")
 		noTrust       = fs.Bool("no-trust", false, "do not install the host CA in ~/.ssh/known_hosts")
 	)
+	var ttl time.Duration
+	fs.Func("ttl", "request a session `duration` for this OpenBao OIDC login with -as agent (whole seconds above 10s, e.g. 3h30m; default: role TTL)", func(value string) error {
+		d, err := time.ParseDuration(value)
+		if err != nil {
+			return err
+		}
+		if err := backend.ValidateLoginTTL(d); err != nil {
+			return err
+		}
+		ttl = d
+		return nil
+	})
 	var delegated *config.PersonalKeys
 	fs.Func("delegated-keys", "delegated key mounts for -as agent: `transit_mount,index_mount` (requires -key-owner-field)", func(value string) error {
 		transit, index, ok := strings.Cut(value, ",")
@@ -72,6 +84,9 @@ func cmdLogin(g *globals, args []string) error {
 	}
 	if *persona != config.PersonaHuman && *persona != config.PersonaAgent {
 		return fmt.Errorf("-as must be %s or %s", config.PersonaHuman, config.PersonaAgent)
+	}
+	if ttl != 0 && *persona != config.PersonaAgent {
+		return errors.New("-ttl requires -as agent")
 	}
 	if delegated != nil {
 		if *persona != config.PersonaAgent {
@@ -163,6 +178,10 @@ func cmdLogin(g *globals, args []string) error {
 	if current, _, _ := cfg.Resolve(""); current != name {
 		cfg.Current = name
 	}
+	oidc := ctx.LoginFor(*persona).Method == "oidc"
+	if ttl != 0 && (ctx.BackendName() != "openbao" || !oidc || *token != "") {
+		return errors.New("-ttl requires OpenBao OIDC login without -token")
+	}
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -179,19 +198,37 @@ func cmdLogin(g *globals, args []string) error {
 	if *persona == config.PersonaAgent && ctx.DelegatedKeys != nil {
 		fmt.Fprintf(g.errOut, "Delegated access: the agent and anyone with its token can sign arbitrary data with all your keys in %s, including hidden keys and keys added later, until the token expires.\n\n", ctx.DelegatedKeys.TransitMount)
 	}
+	if *persona == config.PersonaAgent && oidc && ctx.BackendName() == "openbao" {
+		if ttl != 0 {
+			fmt.Fprintf(g.errOut, "Requested session TTL: %s.\n", ttl)
+		}
+		fmt.Fprintln(g.errOut, "Anyone with a renewable token and permission to renew it can extend the lease up to OpenBao's maximum, even beyond the initial session TTL.")
+	}
 	sess, err := b.Login(sigCtx, *persona, backend.LoginOptions{
-		Token: *token, Out: g.errOut, OpenURL: browser.Open, NoBrowser: *noBrowser,
+		Token: *token, TTL: ttl, Out: g.errOut, OpenURL: browser.Open, NoBrowser: *noBrowser,
 	})
 	if err != nil {
 		return fmt.Errorf("login failed: %w", err)
 	}
 	sess.Context = name
 	// Only remember the context once a login has worked.
-	if err := cfg.Save(); err != nil {
+	err = cfg.Save()
+	if err == nil {
+		err = g.store().Save(sess)
+	}
+	if err != nil {
+		// Revoke only freshly issued OIDC tokens, never a caller's own token.
+		if *persona == config.PersonaAgent && oidc && ctx.BackendName() != "local" {
+			cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if b.Logout(cleanup, sess) != nil {
+				return fmt.Errorf("%w; failed to revoke the new OIDC token", err)
+			}
+		}
 		return err
 	}
-	if err := g.store().Save(sess); err != nil {
-		return err
+	if left := time.Until(sess.ExpiresAt); ttl != 0 && left < ttl-2*time.Second {
+		fmt.Fprintf(g.errOut, "warning: OpenBao granted a shorter lease than requested (%s remaining, requested %s)\n", left.Round(time.Second), ttl)
 	}
 	fmt.Fprintf(g.out, "Logged in to %s as %s (%s%s)\n", name, sess.DisplayName, sess.Persona, expiry(sess))
 
@@ -215,7 +252,14 @@ func expiry(s *backend.Session) string {
 	if s.ExpiresAt.IsZero() {
 		return ", no expiry"
 	}
+	if s.Persona == config.PersonaAgent {
+		return ", expires " + agentExpiry(s.ExpiresAt, time.Now())
+	}
 	return ", expires " + s.ExpiresAt.Local().Format("Jan 2 15:04")
+}
+
+func agentExpiry(expires, now time.Time) string {
+	return fmt.Sprintf("%s, %s remaining", expires.Local().Format("Jan 2 15:04:05 MST"), expires.Sub(now).Round(time.Second))
 }
 
 // trust writes the host CA's @cert-authority line for a context.
@@ -272,7 +316,11 @@ func cmdLogout(g *globals, args []string) error {
 	if b, err := backends.Open(name, ctx); err == nil {
 		lctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		if err := b.Logout(lctx, sess); err != nil {
-			fmt.Fprintf(g.errOut, "warning: revoking the token failed: %v\n", err)
+			if sess.Persona == config.PersonaAgent {
+				fmt.Fprintln(g.errOut, "warning: could not confirm revocation of the agent token; it may still be valid")
+			} else {
+				fmt.Fprintf(g.errOut, "warning: revoking the token failed: %v\n", err)
+			}
 		}
 		cancel()
 	}

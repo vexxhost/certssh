@@ -11,6 +11,7 @@ import (
 	sshagent "golang.org/x/crypto/ssh/agent"
 
 	"github.com/vexxhost/certssh/internal/agent"
+	"github.com/vexxhost/certssh/internal/config"
 	"github.com/vexxhost/certssh/internal/session"
 )
 
@@ -90,7 +91,9 @@ func cmdStatus(g *globals, args []string) error {
 			fmt.Fprintf(w, "Session\t%s, %s, expired (%s -context %s)\n", sess.DisplayName, sess.Persona, loginHint(ctx, sess), name)
 		default:
 			left := ""
-			if !sess.ExpiresAt.IsZero() {
+			if sess.Persona == config.PersonaAgent && !sess.ExpiresAt.IsZero() {
+				left = ", expires " + agentExpiry(sess.ExpiresAt, now)
+			} else if !sess.ExpiresAt.IsZero() {
 				left = fmt.Sprintf(", expires %s (in %s)", sess.ExpiresAt.Local().Format("15:04"), sess.ExpiresAt.Sub(now).Round(time.Minute))
 			}
 			fmt.Fprintf(w, "Session\t%s, %s%s\n", sess.DisplayName, sess.Persona, left)

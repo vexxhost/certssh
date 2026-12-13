@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -34,6 +35,8 @@ type Session struct {
 	RenewedAt time.Time `json:"renewed_at,omitzero"`
 }
 
+const expiryMargin = 10 * time.Second
+
 // Expired reports whether the session is expired at t, allowing a margin so
 // a certificate is not requested with a token about to lapse.
 func (s *Session) Expired(t time.Time) bool {
@@ -43,7 +46,7 @@ func (s *Session) Expired(t time.Time) bool {
 	if s.ExpiresAt.IsZero() {
 		return false
 	}
-	return !t.Add(10 * time.Second).Before(s.ExpiresAt)
+	return !t.Add(expiryMargin).Before(s.ExpiresAt)
 }
 
 // NeedsRenewal reports whether more than half the token's current lease has
@@ -72,6 +75,9 @@ func (s *Session) Identity() string {
 
 // LoginOptions carries what a login needs from the caller.
 type LoginOptions struct {
+	// TTL requests a one-time lease adjustment for agent OIDC logins.
+	// Zero leaves the initial lease unchanged.
+	TTL time.Duration
 	// Token is used by the token method; empty falls back to the
 	// environment and the CLI token file.
 	Token string
@@ -83,6 +89,15 @@ type LoginOptions struct {
 	// Silent allows only logins that need nothing from the user, such as a
 	// token from the Windows web account manager; the fallback is skipped.
 	Silent bool
+}
+
+// ValidateLoginTTL checks an explicit request. The renewal API uses integer
+// seconds (including on 32-bit clients); OpenBao sets the policy maximum.
+func ValidateLoginTTL(ttl time.Duration) error {
+	if ttl <= expiryMargin || ttl%time.Second != 0 || ttl/time.Second > math.MaxInt32 {
+		return errors.New("-ttl must be a whole number of seconds greater than 10s and fit in a signed 32-bit integer")
+	}
+	return nil
 }
 
 // ErrInteractionRequired means a silent login was asked for but the user
