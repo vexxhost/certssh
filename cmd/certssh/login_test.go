@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -199,7 +200,9 @@ func TestLoginSaveFailureRevokesOnlyNewOIDCTokens(t *testing.T) {
 			}))
 			defer srv.Close()
 			err := run([]string{"login", "-as", "agent", "-method", tc.method, "-no-browser", "-no-trust", srv.URL}, io.Discard, io.Discard)
-			if err == nil || !strings.Contains(err.Error(), dir) {
+			var renameErr *os.LinkError
+			var pathErr *os.PathError
+			if (tc.failConfig && !errors.As(err, &renameErr)) || (!tc.failConfig && !errors.As(err, &pathErr)) {
 				t.Fatalf("expected a persistence error, got %v", err)
 			}
 			if strings.Contains(err.Error(), "failed to revoke") != tc.failConfig || strings.Contains(err.Error(), "new-token") {
