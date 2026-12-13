@@ -109,7 +109,10 @@ to an identity provider claim.
 ### Delegate your keys to another machine
 
 With claim ownership, a separate OpenBao role lets you approve a login in
-your browser for up to 30 minutes. Ordinary agent logins have no personal
+your browser. Request a lease for one login with `certssh login -as agent
+-ttl 3h30m`, or omit `-ttl` for the role's default. With self-renewal enabled,
+any token holder can renew up to the server's hard maximum, even after a
+shorter request. Ordinary agent logins have no personal
 key access by default. A delegated token can sign arbitrary data with **all
 your keys** in those mounts, including hidden and newly created keys. It
 can't manage them. See [Delegated keys](docs/delegated-keys.md) for the

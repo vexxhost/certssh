@@ -312,6 +312,38 @@ func TestOpenSSHGetsTheRightCertificatePerHost(t *testing.T) {
 	}
 }
 
+func TestAgentLeaseOutlivesCertificate(t *testing.T) {
+	requireSSH(t)
+	e := newEnv(t, func(cfg *config.Config) {
+		c := cfg.Contexts["test"]
+		c.Local.AllowedPrincipals = []string{"agent:infra"}
+		c.Local.TTL = "24h"
+		c.TTL = "30m"
+	})
+	e.login(config.PersonaAgent)
+	infra, _ := e.server([]string{"infra-1"}, "agent:infra", nil, true)
+	if err := e.ssh(infra, "infra-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Age only the cached certificate. A new connection must obtain another
+	// one using the existing agent session without an interactive login.
+	_, contexts, _ := e.agent.snapshot()
+	cs := contexts[0]
+	cs.mu.Lock()
+	for _, entry := range cs.certs {
+		cert := *entry.cert
+		cert.ValidBefore = 1
+		entry.cert = &cert
+	}
+	cs.mu.Unlock()
+	if err := e.ssh(infra, "infra-1"); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.agent.Signs(); n != 2 {
+		t.Fatalf("got %d signings, want initial certificate and one replacement", n)
+	}
+}
+
 func TestConcurrentConnectionsSignOnce(t *testing.T) {
 	requireSSH(t)
 	e := newEnv(t, nil)

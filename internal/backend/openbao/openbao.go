@@ -79,16 +79,109 @@ func (b *Backend) with(token string) (*api.Client, error) {
 
 // Login opens a session with the persona's configured method.
 func (b *Backend) Login(ctx context.Context, persona string, opts backend.LoginOptions) (*backend.Session, error) {
-	token, err := b.login(ctx, b.ctx.LoginFor(persona), opts)
+	l := b.ctx.LoginFor(persona)
+	agentOIDC := persona == config.PersonaAgent && l.Method == "oidc"
+	if opts.TTL != 0 {
+		if !agentOIDC || b.ctx.BackendName() != "openbao" || opts.Token != "" {
+			return nil, errors.New("-ttl requires an OpenBao agent OIDC login")
+		}
+		if err := backend.ValidateLoginTTL(opts.TTL); err != nil {
+			return nil, err
+		}
+	}
+	token, err := b.login(ctx, l, opts)
 	if err != nil {
 		return nil, err
 	}
-	sess, err := b.lookup(ctx, token)
+	if agentOIDC && (opts.TTL != 0 || b.ctx.DelegatedKeys != nil) {
+		sess, err := b.agentLease(ctx, token, opts.TTL)
+		if err != nil {
+			// Only revoke a newly issued token, never a supplied credential.
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if b.Logout(cleanup, &backend.Session{Persona: persona, Token: token}) != nil {
+				err = fmt.Errorf("%w; could not confirm revocation of the new agent token", err)
+			}
+		}
+		return sess, err
+	}
+	secret, err := b.lookup(ctx, token)
 	if err != nil {
 		return nil, fmt.Errorf("looking up the new token: %w", err)
 	}
-	sess.Persona = persona
+	return b.session(token, persona, secret), nil
+}
+
+// agentLease adjusts the initial lease at most once. The final lookup is
+// authoritative: a role or mount can grant less than the requested increment.
+func (b *Backend) agentLease(ctx context.Context, token string, ttl time.Duration) (*backend.Session, error) {
+	secret, err := b.agentLookup(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	if ttl > 0 {
+		seconds := int(ttl / time.Second)
+		if maxTTL := positiveInt(secret.Data["explicit_max_ttl"]); maxTTL > 0 && seconds > maxTTL {
+			return nil, fmt.Errorf("requested TTL %s exceeds OpenBao explicit_max_ttl of %ds", ttl, maxTTL)
+		}
+		c, err := b.with(token)
+		if err != nil {
+			return nil, err
+		}
+		renewal, err := c.Auth().Token().RenewSelfWithContext(ctx, seconds)
+		if err != nil {
+			return nil, fmt.Errorf("requesting agent TTL %s via renew-self: %w", ttl, leaseError(err))
+		}
+		if renewal == nil || renewal.Auth == nil || renewal.Auth.LeaseDuration <= 0 || renewal.Auth.LeaseDuration > seconds {
+			return nil, errors.New("renew-self returned an invalid or excessive agent lease")
+		}
+		secret, err = b.agentLookup(ctx, token)
+		if err != nil {
+			return nil, err
+		}
+	}
+	sess := b.session(token, config.PersonaAgent, secret)
+	now := b.now()
+	if sess.ExpiresAt.IsZero() || sess.Expired(now) {
+		return nil, errors.New("agent login requires a valid future expiration")
+	}
+	// expire_time is absolute; tolerate small server/client clock differences.
+	if ttl > 0 && (positiveInt(secret.Data["ttl"]) > int(ttl/time.Second) || sess.ExpiresAt.After(now.Add(ttl+5*time.Second))) {
+		return nil, errors.New("OpenBao granted a longer agent lease than requested")
+	}
+	// The token may still be renewable in OpenBao; do not extend it in the agent.
+	sess.Renewable = false
+	if ttl > 0 {
+		sess.RenewedAt = now
+	}
 	return sess, nil
+}
+
+func (b *Backend) agentLookup(ctx context.Context, token string) (*api.Secret, error) {
+	secret, err := b.lookup(ctx, token)
+	if err != nil {
+		return nil, fmt.Errorf("looking up the new agent token: %w", leaseError(err))
+	}
+	if mounts := b.ctx.DelegatedKeys; mounts != nil {
+		if _, err := personalOwner(config.PersonaAgent, mounts, secret.Data); err != nil {
+			return nil, err
+		}
+	} else if positiveInt(secret.Data["ttl"]) == 0 {
+		return nil, errors.New("agent login requires a positive TTL for expiration")
+	}
+	return secret, nil
+}
+
+// Never echo server response bodies from authenticated lease operations.
+func leaseError(err error) error {
+	var re *api.ResponseError
+	if errors.As(err, &re) {
+		return fmt.Errorf("OpenBao returned HTTP %d", re.StatusCode)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return errors.New("OpenBao request failed")
 }
 
 func (b *Backend) login(ctx context.Context, l config.Login, opts backend.LoginOptions) (string, error) {
@@ -165,7 +258,7 @@ func tokenFromEnvironment() string {
 	return ""
 }
 
-func (b *Backend) lookup(ctx context.Context, token string) (*backend.Session, error) {
+func (b *Backend) lookup(ctx context.Context, token string) (*api.Secret, error) {
 	c, err := b.with(token)
 	if err != nil {
 		return nil, err
@@ -177,8 +270,12 @@ func (b *Backend) lookup(ctx context.Context, token string) (*backend.Session, e
 	if secret == nil || secret.Data == nil {
 		return nil, errors.New("empty token lookup")
 	}
+	return secret, nil
+}
+
+func (b *Backend) session(token, persona string, secret *api.Secret) *backend.Session {
 	now := b.now()
-	sess := &backend.Session{Context: b.name, Token: token, IssuedAt: now}
+	sess := &backend.Session{Context: b.name, Persona: persona, Token: token, IssuedAt: now}
 	sess.Accessor, _ = secret.TokenAccessor()
 	sess.Policies, _ = secret.TokenPolicies()
 	sess.Renewable, _ = secret.TokenIsRenewable()
@@ -197,7 +294,7 @@ func (b *Backend) lookup(ctx context.Context, token string) (*backend.Session, e
 	} else if ttl, err := secret.TokenTTL(); err == nil && ttl > 0 {
 		sess.ExpiresAt = now.Add(ttl)
 	}
-	return sess, nil
+	return sess
 }
 
 // Sign asks the user CA's role to sign the key.
@@ -353,7 +450,10 @@ func (b *Backend) Logout(ctx context.Context, s *backend.Session) error {
 	}
 	err = c.Auth().Token().RevokeSelfWithContext(ctx, "")
 	var re *api.ResponseError
-	if errors.As(err, &re) && re.StatusCode == http.StatusForbidden {
+	// A failed agent login may need to discard a freshly minted token. A
+	// policy denial does not establish that it is already revoked.
+	agentOIDC := s.Persona == config.PersonaAgent && b.ctx.LoginFor(s.Persona).Method == "oidc"
+	if !agentOIDC && errors.As(err, &re) && re.StatusCode == http.StatusForbidden {
 		return nil
 	}
 	return err

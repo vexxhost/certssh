@@ -9,6 +9,11 @@ path "auth/token/revoke-self" {
   capabilities = ["update"]
 }
 
+# Allow login -ttl. Any holder can renew up to the role's explicit maximum.
+path "auth/token/renew-self" {
+  capabilities = ["update"]
+}
+
 path "certssh-index-v2/data/certssh/users/{{identity.entity.aliases.ACCESSOR.name}}" {
   capabilities = ["read"]
 }

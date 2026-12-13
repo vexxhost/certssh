@@ -6,20 +6,23 @@ Pass --backend openbao or --backend vault to test just one server.
 """
 
 import argparse
-import base64
 import json
 import os
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import time
 import uuid
 from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
+
+from oidc import provider, sign as sign_jwt
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,14 +70,9 @@ def setup_claims(api, root, work):
             'token_ttl': '30m', 'token_max_ttl': '30m', 'token_explicit_max_ttl': '30m',
         })
 
-    def encode(data):
-        return base64.urlsafe_b64encode(data).rstrip(b'=')
-
     def assertion(mount, oid, iss):
         claims = {'iss': iss, 'aud': mount, 'oid': oid, 'exp': int(time.time()) + 60}
-        payload = encode(b'{"alg":"RS256"}') + b'.' + encode(json.dumps(claims).encode())
-        signature = subprocess.check_output(['openssl', 'dgst', '-sha256', '-sign', key], input=payload)
-        return {'role': 'keys', 'jwt': (payload + b'.' + encode(signature)).decode()}
+        return {'role': 'keys', 'jwt': sign_jwt(key, claims)}
 
     # Even a correctly signed assertion for another tenant must fail.
     for mount in policies:
@@ -91,6 +89,80 @@ def setup_claims(api, root, work):
         return token, info['entity_id']
 
     return issue
+
+
+def exercise_leases(api, root, addr, work, stack, oid, certssh, env, ssh):
+    # Reuse the JWT agent mount (including its policy and owner alias) for
+    # browser login. Only the identity provider is mocked, not OpenBao.
+    callback = f'http://{addr}/v1/auth/agents/oidc/callback'
+    issuer, cert = provider(stack, work, oid, callback)
+    browser = build_opener(ProxyHandler({}), HTTPSHandler(context=ssl.create_default_context(cafile=cert)))
+    api(root, 'PUT', 'auth/agents/config', {
+        'oidc_discovery_url': issuer, 'oidc_discovery_ca_pem': cert.read_text(),
+        'oidc_client_id': 'certssh', 'oidc_client_secret': 'test',
+    })
+    api(root, 'PUT', 'auth/agents/role/keys', {
+        'role_type': 'oidc', 'user_claim': 'oid', 'bound_audiences': ['certssh'],
+        'claim_mappings': {'oid': 'oid'}, 'allowed_redirect_uris': [callback],
+        'callback_mode': 'direct', 'oidc_disable_confirmation': True, 'poll_interval': 1,
+        'token_policies': ['certssh-delegated'], 'token_no_default_policy': True,
+        'token_ttl': '30m', 'token_max_ttl': '24h', 'token_explicit_max_ttl': '24h',
+    })
+    session = work / '.config/certssh/sessions/delegated.json'
+
+    def login(*args, reject=False):
+        cmd = [certssh, 'login', '-as', 'agent', '-no-browser', *args]
+        log = work / 'login.log'
+        with log.open('w') as out, ExitStack() as cleanup:
+            proc = cleanup.enter_context(subprocess.Popen(cmd, env=env, stdout=out, stderr=out))
+            cleanup.callback(proc.kill)
+            ready(lambda: proc.poll() is not None or 'Waiting for approval' in log.read_text())
+            links = [s for s in log.read_text().split() if s.startswith(issuer + '/authorize?')]
+            assert len(links) == 1, log.read_text()
+            with browser.open(links[0], timeout=10) as response:
+                assert response.status == 200
+            result = proc.wait(timeout=15)
+        if reject:
+            assert result and 'ttl' in log.read_text().lower() and not session.exists(), log.read_text()
+            return
+        assert result == 0, log.read_text()
+        saved = json.loads(session.read_text())
+        info = api(saved['token'], 'GET', 'auth/token/lookup-self')['data']
+        assert info['explicit_max_ttl'] == 86400 and info['creation_ttl'] == 1800
+        expires = datetime.fromisoformat(saved['expires_at'].replace('Z', '+00:00')).timestamp()
+        assert abs(expires - time.time() - info['ttl']) < 3
+        ssh()
+        return saved['token'], info['ttl']
+
+    def logout(token):
+        subprocess.run([certssh, 'logout'], env=env, check=True)
+        api(token, 'GET', 'auth/token/lookup-self', deny=True)
+
+    token, ttl = login('-method', 'oidc', '-mount', 'agents', '-role', 'keys', '-callback', 'direct', '-ttl', '45m')
+    assert 2690 <= ttl <= 2700, ttl
+    logout(token)
+    for args, seconds in [(('-ttl', '3h30m'), 12600), (('-ttl', '24h'), 86400), ((), 1800)]:
+        token, ttl = login(*args)
+        assert seconds - 10 <= ttl <= seconds, ttl
+        # A raw renewal cannot exceed the original 24h deadline either.
+        if not args:
+            api(token, 'PUT', 'auth/token/renew-self', {'increment': '25h'})
+            info = api(token, 'GET', 'auth/token/lookup-self')['data']
+            assert 86390 <= info['ttl'] <= 86400
+            assert time.time() + info['ttl'] <= info['creation_time'] + 86402
+        logout(token)
+    before = set(api(root, 'LIST', 'auth/token/accessors')['data']['keys'])
+    login('-ttl', '25h', reject=True)
+    assert set(api(root, 'LIST', 'auth/token/accessors')['data']['keys']) <= before
+    ssh(False)
+    print('PASS: OIDC agent TTL, default on re-login, hard cap, logout and failed login revocation', flush=True)
+
+    token, ttl = login('-ttl', '20s')
+    assert 10 < ttl <= 20, ttl
+    time.sleep(ttl + 2)
+    api(token, 'GET', 'auth/token/lookup-self', deny=True)
+    ssh(False)
+    print('PASS: short OIDC lease expired without automatic renewal; fresh SSH denied', flush=True)
 
 
 def exercise(backend, binary, certssh, work, stack):
@@ -369,6 +441,9 @@ LogLevel ERROR
     assert offered() == [public, later]
     ssh()
     print('PASS: delegated SSH, management denial, logout and re-login', flush=True)
+    if backend == 'openbao':
+        subprocess.run([certssh, 'logout'], env=env, check=True)
+        exercise_leases(api, root, addr, work, stack, oid, certssh, env, ssh)
 
 
 if __name__ == '__main__':

@@ -105,7 +105,7 @@ bao write auth/agents/role/keys - <<'EOF'
   "oidc_scopes": ["profile"],
   "user_claim": "oid", "claim_mappings": {"oid": "oid"},
   "token_policies": ["certssh-delegated"], "token_no_default_policy": true,
-  "token_ttl": "30m", "token_max_ttl": "30m", "token_explicit_max_ttl": "30m"
+  "token_ttl": "30m", "token_max_ttl": "24h", "token_explicit_max_ttl": "24h"
 }
 EOF
 ```
@@ -116,6 +116,21 @@ cannot enforce how a bearer token was obtained. The explicit maximum caps
 lifetime even across renewals. The raw token permits **arbitrary signatures
 with all present and future keys under that owner prefix**, including keys
 absent from the index. Use backend audit logs to track direct calls.
+
+## Choose a delegation window
+
+**Before raising the maximum above 30 minutes**, upgrade the CLI and restart
+the running agent on every delegated machine with v0.9.0 or later. Older
+clients reject delegated keys based on the explicit maximum, even when the
+initial lease is short. Human-only workstations need no change.
+
+The example starts with 30 minutes and allows [one-time requests](delegated-keys.md#request-a-lease-for-one-login)
+up to 24 hours. Check `bao read sys/auth/agents/tune` for a lower mount cap.
+Set both maxima to your trust window: **any holder** of a live token with
+`auth/token/renew-self` can renew it until the explicit maximum from issuance.
+To retain fixed 30-minute leases, use `30m` for all three fields and omit
+`auth/token/renew-self` from the delegated ACL. Revoke outstanding tokens
+by accessor when rolling back; a role change alone does not revoke them.
 
 ## Verify isolation
 

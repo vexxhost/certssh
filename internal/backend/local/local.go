@@ -49,7 +49,10 @@ func (b *Backend) signer() (ssh.Signer, error) {
 }
 
 // Login checks the CA key is readable and opens a session.
-func (b *Backend) Login(_ context.Context, persona string, _ backend.LoginOptions) (*backend.Session, error) {
+func (b *Backend) Login(_ context.Context, persona string, opts backend.LoginOptions) (*backend.Session, error) {
+	if opts.TTL != 0 {
+		return nil, fmt.Errorf("-ttl requires an agent OIDC login")
+	}
 	if _, err := b.signer(); err != nil {
 		return nil, fmt.Errorf("reading CA key: %w", err)
 	}

@@ -66,29 +66,34 @@ func (b *Backend) PersonalOwner(ctx context.Context, s *backend.Session) (string
 	if secret == nil {
 		return "", backend.ErrDenied
 	}
+	return personalOwner(s.Persona, mounts, secret.Data)
+}
+
+// personalOwner applies the same live token checks at login and at use.
+func personalOwner(persona string, mounts *config.PersonalKeys, data map[string]any) (string, error) {
 	// A group grant alone must not opt every login into delegation.
-	policies, _ := secret.Data["policies"].([]any)
+	policies, _ := data["policies"].([]any)
 	delegated := slices.Contains(policies, any("certssh-delegated"))
-	if s.Persona == config.PersonaAgent {
+	if persona == config.PersonaAgent {
 		if !delegated || mounts.Owner.Source != config.OwnerTokenMetadata {
 			return "", fmt.Errorf("%w: agent login requires certssh-delegated and a mapped owner", backend.ErrDenied)
 		}
-		ttl, maximum := positiveInt(secret.Data["ttl"]), positiveInt(secret.Data["explicit_max_ttl"])
-		if ttl == 0 || maximum == 0 || ttl > maximum || maximum > 1800 {
-			return "", fmt.Errorf("%w: delegated login requires a hard lifetime of at most 30 minutes", backend.ErrDenied)
+		ttl, maximum := positiveInt(data["ttl"]), positiveInt(data["explicit_max_ttl"])
+		if ttl == 0 || maximum == 0 || ttl > maximum {
+			return "", fmt.Errorf("%w: delegated login requires a positive TTL within a finite explicit_max_ttl", backend.ErrDenied)
 		}
 	} else if delegated {
 		return "", fmt.Errorf("%w: delegated tokens require -as agent", backend.ErrDenied)
 	}
 	switch mounts.Owner.Source {
 	case "", config.OwnerEntityID:
-		owner, _ := secret.Data["entity_id"].(string)
+		owner, _ := data["entity_id"].(string)
 		if !backend.ValidOwner(owner) {
 			return "", errors.New("token lookup returned no valid entity ID")
 		}
 		return owner, nil
 	case config.OwnerTokenMetadata:
-		meta, _ := secret.Data["meta"].(map[string]any)
+		meta, _ := data["meta"].(map[string]any)
 		owner, _ := meta[mounts.Owner.Field].(string)
 		// Fixed-width IDs cannot collide across the owner-name prefix boundary.
 		if !ownerUUID.MatchString(owner) || owner == "00000000-0000-0000-0000-000000000000" {
