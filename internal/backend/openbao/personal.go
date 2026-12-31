@@ -176,7 +176,14 @@ func (b *Backend) readEntry(ctx context.Context, s *backend.Session, owner, entr
 		if err != nil || (key.PublicKey != nil && !readableByV09(key.PublicKey)) {
 			return key, err
 		}
-		// Not a marked entry: 0.9 allowed names that start with the prefix.
+		// Either that key is gone, or this is not a marked entry: 0.9 allowed
+		// names that start with the prefix. A policy that lists exact key paths
+		// denies the second read.
+		key, err = b.readPersonalKey(ctx, s, owner, entry)
+		if errors.Is(err, backend.ErrDenied) {
+			return backend.PersonalKey{}, nil
+		}
+		return key, err
 	}
 	return b.readPersonalKey(ctx, s, owner, entry)
 }

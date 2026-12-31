@@ -340,7 +340,13 @@ UsePAM no
 StrictModes no
 LogLevel ERROR
 ''')
-    start(shutil.which('sshd') or '/usr/sbin/sshd', '-D', '-e', '-f', sshd_config)
+    sshd = shutil.which('sshd') or '/usr/sbin/sshd'
+    # OpenSSH 9.8+ refuses connections from an address after a few failed logins.
+    option = 'PerSourcePenalties=no'
+    if subprocess.run([sshd, '-t', '-f', sshd_config, '-o', option], capture_output=True).returncode == 0:
+        start(sshd, '-D', '-e', '-f', sshd_config, '-o', option)
+    else:
+        start(sshd, '-D', '-e', '-f', sshd_config)
     ready((work / 'sshd.pid').exists)
 
     def ssh(success=True, env=env):
@@ -400,6 +406,17 @@ LogLevel ERROR
     assert offered() == [rsa, *imported, *mixed]
     api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': entries}})
     keys('list')
+    # A deleted P-384 key hides nothing, even if the policy lists exact paths.
+    exact = policy.replace('ssh-keys/keys/{{identity.entity.id}}-*', 'ssh-keys/keys/{{identity.entity.id}}-work')
+    assert exact != policy
+    api(root, 'PUT', 'sys/policies/acl/personal', {'policy': exact + '''
+path "ssh-keys/keys/{{identity.entity.id}}-deleted" { capabilities = ["read"] }
+'''})
+    api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': ['work', 'v2--deleted']}})
+    api(bob, 'GET', f'ssh-keys/keys/{b}-v2--deleted', deny=True)
+    assert [line.split()[0] for line in keys('list').splitlines()] == ['work']
+    api(root, 'PUT', 'sys/policies/acl/personal', {'policy': policy})
+    api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': entries}})
     print('PASS: mixed key types, one key per server, unknown type skipped', flush=True)
 
     if v09:

@@ -129,7 +129,7 @@ func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, 
 		if expected != nil && ssh.FingerprintSHA256(key.PublicKey) != ssh.FingerprintSHA256(expected) {
 			return zero, fmt.Errorf("imported key %q has a different fingerprint; refusing to enroll it", name)
 		}
-		err = b.changeIndex(ctx, s, owner, name, indexEntry(key))
+		err = b.changeIndex(ctx, s, owner, name, indexEntry(key), entriesFor(key))
 	}
 	if err != nil {
 		return zero, fmt.Errorf("created Transit key %q but could not enroll it: %w; verify the key and run certssh keys add %s", name, err, name)
@@ -176,7 +176,7 @@ func (b *Backend) AddPersonal(ctx context.Context, s *backend.Session, name stri
 	if !backend.ValidKeyName(entry) {
 		return backend.PersonalKey{}, errNameTooLong
 	}
-	if err := b.changeIndex(ctx, s, owner, name, entry); err != nil {
+	if err := b.changeIndex(ctx, s, owner, name, entry, entriesFor(key)); err != nil {
 		return backend.PersonalKey{}, err
 	}
 	return key, nil
@@ -188,7 +188,13 @@ func (b *Backend) RemovePersonal(ctx context.Context, s *backend.Session, name s
 	if err != nil {
 		return err
 	}
-	return b.changeIndex(ctx, s, owner, name, "")
+	// Which entry is this key's? Hiding a key must also work when it is gone or
+	// unusable, so any failure to read it leaves both.
+	mine := isEntryFor(name)
+	if key, err := b.readPersonalKey(ctx, s, owner, name); err == nil && key.PublicKey != nil {
+		mine = entriesFor(key)
+	}
+	return b.changeIndex(ctx, s, owner, name, "", mine)
 }
 
 // maxNewName leaves room for newerPrefix in the 64 characters of an entry.
@@ -209,9 +215,18 @@ func isEntryFor(name string) func(string) bool {
 	return func(entry string) bool { return entry == name || entry == newerPrefix+name }
 }
 
-// changeIndex lists the key as entry, or removes it when entry is empty. Only
-// retry a conflicting KV write. Never repeat a Transit operation.
-func (b *Backend) changeIndex(ctx context.Context, s *backend.Session, owner, name, entry string) error {
+// entriesFor matches the entries that stand for a key. For a type 0.9 can read,
+// one with the prefix is another key, whose name starts with it.
+func entriesFor(k backend.PersonalKey) func(string) bool {
+	if readableByV09(k.PublicKey) {
+		return func(entry string) bool { return entry == k.Name }
+	}
+	return isEntryFor(k.Name)
+}
+
+// changeIndex replaces the entries that are mine with entry, or removes them
+// when it is empty. Only retry a conflicting KV write. Never repeat a Transit operation.
+func (b *Backend) changeIndex(ctx context.Context, s *backend.Session, owner, name, entry string, mine func(string) bool) error {
 	c, err := b.with(s.Token)
 	if err != nil {
 		return err
@@ -222,8 +237,8 @@ func (b *Backend) changeIndex(ctx context.Context, s *backend.Session, owner, na
 			return err
 		}
 		before := slices.Clone(names)
-		i := slices.IndexFunc(names, isEntryFor(name))
-		names = slices.DeleteFunc(names, isEntryFor(name))
+		i := slices.IndexFunc(names, mine)
+		names = slices.DeleteFunc(names, mine)
 		switch {
 		case entry == "" && i < 0:
 			return fmt.Errorf("key %q is not enrolled", name)

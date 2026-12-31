@@ -472,7 +472,7 @@ Hosts whose sshd sets `PubkeyAcceptedAlgorithms` must include
 
 #### When a role refuses P-384
 
-Until certssh 1.0, a role that does not allow P-384 yet still works by default.
+Until certssh 1.0, a role that allows Ed25519 but not P-384 still works by default.
 When OpenBao or Vault answers that the role does not accept the key's type or size,
 the agent asks once more with an Ed25519 key. No other failure does this: not a
 network error, an expired session, or a refused policy, principal or role.
@@ -482,7 +482,9 @@ name the role to change.
 The agent remembers the refusal for 15 minutes and uses the Ed25519 key without
 asking for P-384. The first certificate it needs after that, it asks for P-384
 again. So once the role allows P-384, the agent goes back to it by itself, when
-the certificate it holds expires. `certssh login` does it at once.
+the certificate it holds expires. Certificates for other principals that it still
+holds stay in use until they expire too, with a warning. `certssh login` replaces
+them all at once.
 
 `key_type_fallback` controls this, under `agent` or on one context:
 
@@ -545,9 +547,9 @@ certificate from the new one.
 
 - The certificate's private key exists only in the agent's memory. On Windows,
   `agent.key: tpm` creates it in the TPM instead ([P-384 or P-256](#key-types)),
-  where it can be used but not read or copied off the device; `tpm-preferred`
-  falls back to memory on machines without a TPM 2.0. A context's `key` setting overrides
-  `agent.key`. The TPM key is deleted when you log in again, log out, or the
+  where it can be used but not read or copied off the device. `tpm-preferred`
+  uses memory on machines without a TPM 2.0, and for an Ed25519 key. A context's
+  `key` setting overrides `agent.key`. The TPM key is deleted when you log in again, log out, or the
   agent stops.
 - Session tokens are stored mode 0600 under `~/.config/certssh/sessions/`.
 - A host's names and principal list are only trusted from a host

@@ -135,6 +135,10 @@ func (a *Agent) Status() Status {
 			if !e.validAt(now) {
 				continue
 			}
+			if e.signer != cs.key && cs.fallback == nil {
+				cst.KeyWarning = fmt.Sprintf("context %q still uses certificates for an earlier %s key until they expire; certssh login replaces them",
+					cs.name, keytype.Of(e.cert.Key).Name)
+			}
 			cst.Certificates = append(cst.Certificates, CertStatus{
 				Principals: e.principals, Serial: e.cert.Serial, KeyID: e.cert.KeyId,
 				ValidBefore: certTime(e.cert.ValidBefore), Signed: e.signed,

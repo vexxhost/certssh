@@ -270,6 +270,26 @@ func TestPersonalKeyIndexEntries(t *testing.T) {
 	}
 	check([]string{"work"}, []string{"work"})
 
+	// "v2--odd" is a key of its own, not another entry for "odd".
+	add("odd", "ed25519", base64.StdEncoding.EncodeToString(pub))
+	index = []string{"v2--odd"}
+	if _, err := b.AddPersonal(t.Context(), s, "odd"); err != nil {
+		t.Fatal(err)
+	}
+	check([]string{"v2--odd", "odd"}, []string{"v2--odd", "odd"})
+	if err := b.RemovePersonal(t.Context(), s, "odd"); err != nil {
+		t.Fatal(err)
+	}
+	check([]string{"v2--odd"}, []string{"v2--odd"})
+
+	// A deleted P-384 key hides nothing, and its entry can still be removed.
+	index = []string{"work", "v2--deleted"}
+	check(index, []string{"work"})
+	if err := b.RemovePersonal(t.Context(), s, "deleted"); err != nil {
+		t.Fatal(err)
+	}
+	check([]string{"work"}, []string{"work"})
+
 	if _, err := b.AddPersonal(t.Context(), s, strings.Repeat("n", 61)); !errors.Is(err, errNameTooLong) {
 		t.Fatalf("got %v", err)
 	}

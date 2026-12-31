@@ -232,6 +232,26 @@ func TestFallbackWhileTheRoleRefusesP384(t *testing.T) {
 	}
 }
 
+// Certificates for the fallback key outlive the fallback, and status says so.
+func TestStatusShowsOldFallbackCertificates(t *testing.T) {
+	e := newEnv(t, nil)
+	ca := &roleCA{allowed: []string{edKey}}
+	useRole(e, ca)
+	e.mustSign("env:infra", edKey)
+	ca.allowed = []string{p384}
+	cs := e.agent.contexts["test"]
+	if _, err := e.agent.ensure(cs, []string{"env:public"}, "host"); err != nil {
+		t.Fatal(err)
+	}
+	if st := contextStatus(e); st.KeyType != "ecdsa-p384" || !strings.Contains(st.KeyWarning, "certificates for an earlier ed25519 key") {
+		t.Fatalf("status %+v", st)
+	}
+	e.mustSign("env:infra", p384)
+	if st := contextStatus(e); st.KeyWarning != "" {
+		t.Fatalf("status %+v", st)
+	}
+}
+
 func TestNewLoginAsksForP384Again(t *testing.T) {
 	e := newEnv(t, nil)
 	ca := &roleCA{allowed: []string{edKey}}

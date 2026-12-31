@@ -81,7 +81,8 @@ devices.
      (see [Key types](../README.md#key-types)).
    - **Use Ed25519 while a signing role refuses P-384:** leave unconfigured.
      Until certssh 1.0 this happens by default, with a warning, and puts the
-     key in memory. Disable it to require P-384. *TPM only* never does it.
+     key in memory. *TPM only* never does it. To require P-384, disable this
+     and choose *ECDSA P-384* as the type.
    - **Sign in with the Windows account:** after step 4 below.
    - **Personal SSH keys:** optional. Leave unconfigured unless you have
      prepared the backend and identities in step 5.
