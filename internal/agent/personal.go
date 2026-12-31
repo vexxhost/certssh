@@ -190,6 +190,7 @@ func (c *conn) signPersonal(set *personalSet, k backend.PersonalKey, data []byte
 			cs.personal = nil
 		}
 		cs.mu.Unlock()
+		c.a.log.Warn("signing with a personal key failed", "context", cs.name, "personal_key", k.Name, "error", err)
 		return nil, err
 	}
 	if _, err := cs.personalSession(set, c.a.now()); err != nil || c.isLocked() || cs != c.a.personalContext() {
@@ -219,8 +220,8 @@ func validUserAuth(b *Bind, key ssh.PublicKey, data []byte, flags agent.Signatur
 		return false
 	}
 	switch key.Type() {
-	case ssh.KeyAlgoED25519:
-		if req.Algorithm != ssh.KeyAlgoED25519 || flags != 0 {
+	case ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA384:
+		if req.Algorithm != key.Type() || flags != 0 {
 			return false
 		}
 	case ssh.KeyAlgoRSA:

@@ -10,6 +10,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
+	"github.com/vexxhost/certssh/internal/keytype"
 	"github.com/vexxhost/certssh/internal/session"
 )
 
@@ -40,6 +41,8 @@ type ContextStatus struct {
 	Session       *SessionStatus `json:"session,omitempty"`
 	Key           string         `json:"key,omitempty"`
 	KeyStorage    string         `json:"key_storage,omitempty"`
+	KeyType       string         `json:"key_type,omitempty"`
+	KeyWarning    string         `json:"key_warning,omitempty"`
 	Profiles      int            `json:"profiles"`
 	Certificates  []CertStatus   `json:"certificates,omitempty"`
 	Denied        []DeniedStatus `json:"denied,omitempty"`
@@ -118,7 +121,9 @@ func (a *Agent) Status() Status {
 		if cs.key != nil {
 			cst.Key = ssh.FingerprintSHA256(cs.key.PublicKey())
 			cst.KeyStorage = cs.keyStorage
+			cst.KeyType = keytype.Of(cs.key.PublicKey()).Name
 		}
+		cst.KeyWarning = cs.keyWarning
 		for _, e := range cs.certs {
 			if !e.validAt(now) {
 				continue
@@ -131,7 +136,7 @@ func (a *Agent) Status() Status {
 		}
 		for k, d := range cs.denied {
 			if now.Before(d.until) {
-				cst.Denied = append(cst.Denied, DeniedStatus{Principals: k, Reason: d.reason, RetryAfter: d.until})
+				cst.Denied = append(cst.Denied, DeniedStatus{Principals: k, Reason: d.err.Error(), RetryAfter: d.until})
 			}
 		}
 		cs.mu.Unlock()

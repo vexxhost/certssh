@@ -3,7 +3,9 @@ package openbao
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -203,6 +205,58 @@ func TestTokenLoginSignRenewLogout(t *testing.T) {
 	_, err = b.Sign(ctx, sess, backend.SignRequest{PublicKey: key, Principals: []string{"env:infra"}, Role: "human"})
 	if !errors.Is(err, backend.ErrSessionExpired) {
 		t.Fatalf("signing after logout: got %v, want ErrSessionExpired", err)
+	}
+}
+
+func p384PubKey(t *testing.T) ssh.PublicKey {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := ssh.NewPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func TestSigningRoleKeyTypes(t *testing.T) {
+	address, root := startBao(t)
+	setupSSH(t, root) // an Ed25519 CA
+	b, err := New("test", &config.Context{Address: address})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &backend.Session{Token: userToken(t, root), ExpiresAt: time.Now().Add(time.Hour)}
+	sign := func(key ssh.PublicKey) (*ssh.Certificate, error) {
+		return b.Sign(t.Context(), sess, backend.SignRequest{PublicKey: key, Principals: []string{"env:infra"}, Role: "human"})
+	}
+	for _, tc := range []struct {
+		lengths       map[string]any
+		p384, ed25519 bool
+	}{
+		{nil, true, true},
+		{map[string]any{"ed25519": 0}, false, true},
+		{map[string]any{"ed25519": 0, "ec": 256}, false, true},
+		{map[string]any{"ed25519": 0, "ec": 384}, true, true},
+		{map[string]any{"ec": []int{256, 384}}, true, false},
+	} {
+		write(t, root, "ssh-client-signer/roles/human", map[string]any{
+			"key_type": "ca", "allow_user_certificates": true, "allowed_users": "env:infra", "allowed_user_key_lengths": tc.lengths,
+		})
+		for _, k := range []struct {
+			ssh.PublicKey
+			allowed bool
+		}{{p384PubKey(t), tc.p384}, {pubKey(t), tc.ed25519}} {
+			cert, err := sign(k.PublicKey)
+			switch {
+			case k.allowed && (err != nil || cert.SignatureKey.Type() != ssh.KeyAlgoED25519):
+				t.Errorf("role %v, %s: %v", tc.lengths, k.Type(), err)
+			case !k.allowed && (!errors.Is(err, backend.ErrKeyRefused) || !errors.Is(err, backend.ErrDenied)):
+				t.Errorf("role %v, %s: got %v, want ErrKeyRefused", tc.lengths, k.Type(), err)
+			}
+		}
 	}
 }
 

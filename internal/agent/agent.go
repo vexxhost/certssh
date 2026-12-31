@@ -120,17 +120,16 @@ func (a *Agent) Reload() error {
 	defer a.mu.Unlock()
 	next := map[string]*contextState{}
 	for name, c := range cfg.Contexts {
+		want, err := keySettingsFor(cfg, c)
+		if err != nil {
+			return fmt.Errorf("context %q: %w", name, err)
+		}
 		if old := a.contexts[name]; old != nil && sameContext(old.cfg, c) {
 			old.mu.Lock()
 			old.sessionMod = time.Time{}
 			old.personal = nil
 			old.hostCAs = nil
-			// A key kept somewhere agent.key no longer asks for is replaced,
-			// along with the certificates signed for it.
-			if old.key != nil && !keyFits(old.keyStorage, cfg.KeyFor(c)) {
-				old.dropKeyLocked()
-				old.certs = map[string]*certEntry{}
-			}
+			old.configureKeyLocked(want)
 			old.mu.Unlock()
 			next[name] = old
 			continue
@@ -143,6 +142,7 @@ func (a *Agent) Reload() error {
 		if err != nil {
 			return fmt.Errorf("context %q: %w", name, err)
 		}
+		cs.settings = want
 		next[name] = cs
 	}
 	for name, old := range a.contexts {

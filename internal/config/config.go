@@ -19,6 +19,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/vexxhost/certssh/internal/keytype"
 	"github.com/vexxhost/certssh/internal/profile"
 )
 
@@ -73,7 +74,9 @@ type Context struct {
 	// HostCAPatterns limits which host names the host CA is trusted for.
 	HostCAPatterns []string `yaml:"host_ca_patterns,omitempty"`
 	// Key overrides agent.key for this context.
-	Key           string        `yaml:"key,omitempty"`
+	Key string `yaml:"key,omitempty"`
+	// KeyType overrides agent.key_type for this context.
+	KeyType       string        `yaml:"key_type,omitempty"`
 	Local         *Local        `yaml:"local,omitempty"`
 	PersonalKeys  *PersonalKeys `yaml:"personal_keys,omitempty"`
 	DelegatedKeys *PersonalKeys `yaml:"delegated_keys,omitempty"`
@@ -190,6 +193,9 @@ type Agent struct {
 	// after the certificate.
 	OfferUpstreamOnMatch *bool  `yaml:"offer_upstream_on_match,omitempty"`
 	Key                  string `yaml:"key,omitempty"`
+	// KeyType is the type of key the agent creates for its certificates:
+	// ecdsa-p384 (the default) or ed25519.
+	KeyType string `yaml:"key_type,omitempty"`
 	// LoginOnDemand has the agent open the browser to log in when a host
 	// needs a certificate and there is no usable session. A pointer, so a
 	// system file or policy can enforce false as well as true.
@@ -519,6 +525,9 @@ func (c *Config) Validate() error {
 	if err := validateKey("agent.key", c.Agent.Key); err != nil {
 		return err
 	}
+	if _, err := keytype.Parse(c.Agent.KeyType); err != nil {
+		return fmt.Errorf("agent.key_type %w", err)
+	}
 	return nil
 }
 
@@ -553,6 +562,15 @@ func (c *Config) KeyFor(ctx *Context) string {
 		return KeyMemory
 	}
 	return key
+}
+
+// KeyTypeFor returns the type of key the agent creates for a context.
+func (c *Config) KeyTypeFor(ctx *Context) (keytype.Type, error) {
+	name := c.Agent.KeyType
+	if ctx != nil && ctx.KeyType != "" {
+		name = ctx.KeyType
+	}
+	return keytype.Parse(name)
 }
 
 func (ctx *Context) validate() error {
@@ -603,6 +621,9 @@ func (ctx *Context) validate() error {
 	}
 	if err := validateKey("key", ctx.Key); err != nil {
 		return err
+	}
+	if _, err := keytype.Parse(ctx.KeyType); err != nil {
+		return fmt.Errorf("key_type %w", err)
 	}
 	for persona, l := range ctx.Login {
 		if err := l.validate("login." + persona); err != nil {

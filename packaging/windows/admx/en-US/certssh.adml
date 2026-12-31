@@ -52,10 +52,18 @@ TPM if available: in the TPM, where the key can be used but never read or copied
 TPM only: in the TPM; devices without a TPM 2.0 get no certificates.
 Memory: in the agent's memory.
 
-TPM keys are ECDSA P-256, which OpenSSH has accepted since 5.7.</string>
+TPM keys are ECDSA P-384, or P-256 with a warning in certssh status when the TPM does not support P-384. A TPM cannot hold an Ed25519 key: see "Type of the SSH key".</string>
       <string id="KeyStorage_TPMPreferred">TPM if available, otherwise memory</string>
       <string id="KeyStorage_TPM">TPM only</string>
       <string id="KeyStorage_Memory">Memory</string>
+
+      <string id="KeyType">Type of the SSH key</string>
+      <string id="KeyType_Help">The type of key the agent creates for its certificates. Versions 0.9 and earlier ignore this setting.
+
+ECDSA P-384: the default when not configured. A signing role that sets allowed_user_key_lengths must allow it.
+Ed25519: for signing roles that do not allow P-384 yet. A TPM cannot hold this type, so with "TPM if available" the key is in memory, and with "TPM only" devices get no certificates.</string>
+      <string id="KeyType_P384">ECDSA P-384</string>
+      <string id="KeyType_Ed25519">Ed25519</string>
 
       <string id="UnknownHost">Certificates offered to unrecognized hosts</string>
       <string id="UnknownHost_Help">What the agent offers to a host it cannot identify from its host certificate, known_hosts or a profile.
@@ -88,6 +96,9 @@ All: every certificate the agent holds.</string>
       </presentation>
       <presentation id="UnknownHost">
         <dropdownList refId="UnknownHost" noSort="true" defaultItem="0">Offer:</dropdownList>
+      </presentation>
+      <presentation id="KeyType">
+        <dropdownList refId="KeyType" noSort="true" defaultItem="0">Key type:</dropdownList>
       </presentation>
     </presentationTable>
   </resources>

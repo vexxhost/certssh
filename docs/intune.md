@@ -76,6 +76,9 @@ devices.
      the browser itself and nobody runs `certssh login`.
    - **Where the SSH key is kept:** *TPM if available*. Switch to *TPM
      only* once every device has a TPM 2.0.
+   - **Type of the SSH key:** leave unconfigured for ECDSA P-384. Choose
+     *Ed25519* only while your signing role does not allow P-384; TPMs cannot
+     hold that type (see [Key types](../README.md#key-types)).
    - **Sign in with the Windows account:** after step 4 below.
    - **Personal SSH keys:** optional. Leave unconfigured unless you have
      prepared the backend and identities in step 5.

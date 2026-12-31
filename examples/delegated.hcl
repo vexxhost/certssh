@@ -30,7 +30,7 @@ path "ssh-keys-v2/sign/{{identity.entity.aliases.ACCESSOR.name}}-*" {
   allowed_parameters = {
     "input"               = []
     "key_version"         = []
-    "hash_algorithm"      = ["sha2-256", "sha2-512"]
+    "hash_algorithm"      = ["sha2-256", "sha2-384", "sha2-512"]
     "signature_algorithm" = ["pkcs1v15"]
   }
 }

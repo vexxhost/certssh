@@ -42,9 +42,14 @@ To start with a new key, generate it inside Transit:
 certssh keys generate work
 ```
 
-The default is Ed25519. For RSA, use `certssh keys generate work -type rsa-3072`
-(`rsa-2048` and `rsa-4096` also work). Pick an unused name of 1–64 lowercase
-letters or digits, with `-` and `_` allowed inside the name.
+The default is ECDSA P-384 (`ecdsa-p384`). For another type, add `-type ed25519`,
+`rsa-2048`, `rsa-3072` or `rsa-4096`. Existing keys of every type keep working.
+Pick an unused name of 1–64 lowercase letters or digits, with `-` and `_`
+allowed inside the name.
+
+Policies installed for certssh v0.9 or earlier refuse P-384. Update them from the
+[current examples](key-ownership.md#install-the-acls), which add `ecdsa-p384` to
+`type` and `sha2-384` to `hash_algorithm`, including in the delegated policy.
 
 If you already have a key, skip generation and import it once on a trusted
 machine. For 1Password, use your item's private key

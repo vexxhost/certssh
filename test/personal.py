@@ -249,8 +249,8 @@ contexts:
     def keys(*args):
         return subprocess.check_output([certssh, 'keys', *args], env=env, text=True)
 
-    def keygen(path, kind='ed25519'):
-        subprocess.run(['ssh-keygen', '-q', '-t', kind, '-N', '', '-f', path], env=env, check=True)
+    def keygen(path, kind='ed25519', *args):
+        subprocess.run(['ssh-keygen', '-q', '-t', kind, *args, '-N', '', '-f', path], env=env, check=True)
         return ' '.join(Path(str(path) + '.pub').read_text().split()[:2])
 
     login(alice)
@@ -288,6 +288,17 @@ contexts:
     metadata = api(bob, 'GET', f'ssh-keys/keys/{b}-work')['data']
     assert metadata['type'] == 'rsa-2048' and metadata['latest_version'] == 1
     assert not metadata['exportable'] and not metadata['allow_plaintext_backup']
+
+    # A policy from before P-384 was the default refuses the new type. That is
+    # an error naming the fix, never a key of another type.
+    policy = (ROOT / 'examples/personal.hcl').read_text()
+    older = policy.replace('"ecdsa-p384", ', '').replace('"sha2-384", ', '')
+    assert older != policy
+    api(root, 'PUT', 'sys/policies/acl/personal', {'policy': older})
+    result = subprocess.run([certssh, 'keys', 'generate', 'new'], env=env, capture_output=True, text=True)
+    assert result.returncode and 'ecdsa-p384' in result.stderr and '-type' in result.stderr, result.stderr
+    assert 'new' not in keys('list')
+    api(root, 'PUT', 'sys/policies/acl/personal', {'policy': policy})
 
     login(alice)
     print('PASS: import, generation and policy isolation', flush=True)
@@ -352,16 +363,19 @@ LogLevel ERROR
     authorized.write_text(rsa + '\n')
     ssh()
     # Exercise stdin import and verify that multiple keys retain index order.
-    with tempfile.TemporaryDirectory(dir=work) as src:
-        private = Path(src) / 'existing'
-        imported = keygen(private, 'rsa')
-        subprocess.run([certssh, 'keys', 'import', 'personal', '-'], env=env,
-                       input=private.read_bytes(), check=True, stdout=subprocess.DEVNULL)
-    assert keys('public', 'personal').strip() == imported
+    imported = []
+    for name, *kind in [('personal', 'rsa'), ('p384', 'ecdsa', '-b', '384')]:
+        with tempfile.TemporaryDirectory(dir=work) as src:
+            private = Path(src) / 'existing'
+            imported.append(keygen(private, *kind))
+            subprocess.run([certssh, 'keys', 'import', name, '-'], env=env,
+                           input=private.read_bytes(), check=True, stdout=subprocess.DEVNULL)
+        assert keys('public', name).strip() == imported[-1]
 
-    assert offered() == [rsa, imported]
-    authorized.write_text(imported + '\n')
-    ssh()
+    assert offered() == [rsa, *imported]
+    for pub in imported:
+        authorized.write_text(pub + '\n')
+        ssh()
     print('PASS: fresh agent, SSH, remove/add and owner switch', flush=True)
 
     issue = setup_claims(api, root, work)
@@ -372,6 +386,7 @@ LogLevel ERROR
     assert not keys('list').strip()
     keys('generate', 'work')
     public = keys('public', 'work').strip()
+    assert public.startswith('ecdsa-sha2-nistp384 '), public
     delegated, agent_id = issue('agents', oid)
     assert human_id != agent_id
 
@@ -379,7 +394,7 @@ LogLevel ERROR
     index = 'certssh-index-v2/data/certssh/users/' + oid
     key = f'ssh-keys-v2/keys/{oid}-work'
     sign = f'ssh-keys-v2/sign/{oid}-work'
-    challenge = {'input': 'YQ==', 'key_version': 1}
+    challenge = {'input': 'YQ==', 'key_version': 1, 'hash_algorithm': 'sha2-384'}
     keys('remove', 'work')
     assert not offered()
     assert api(delegated, 'PUT', sign, challenge)['data']['signature']

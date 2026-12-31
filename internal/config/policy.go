@@ -22,6 +22,7 @@ const (
 	policyWAMMount      = "WamMount"
 	policyLoginOnDemand = "LoginOnDemand"
 	policyKeyStorage    = "KeyStorage"
+	policyKeyType       = "KeyType"
 	policyUnknownHost   = "UnknownHost"
 	policyTransitMount  = "PersonalTransitMount"
 	policyIndexMount    = "PersonalIndexMount"
@@ -31,7 +32,7 @@ const (
 // PolicyValues lists every value certssh reads from PolicyKey.
 var PolicyValues = []string{
 	policyAddress, policyMount, policyWAMClientID, policyWAMTenantID, policyWAMScope, policyWAMMount,
-	policyLoginOnDemand, policyKeyStorage, policyUnknownHost,
+	policyLoginOnDemand, policyKeyStorage, policyKeyType, policyUnknownHost,
 	policyTransitMount, policyIndexMount, policyOwnerField,
 }
 
@@ -111,6 +112,9 @@ func policyConfig(values map[string]any) (*Config, error) {
 		c.Agent.LoginOnDemand = &on
 	}
 	if c.Agent.Key, err = str(policyKeyStorage); err != nil {
+		return nil, err
+	}
+	if c.Agent.KeyType, err = str(policyKeyType); err != nil {
 		return nil, err
 	}
 	if c.Agent.UnknownHost, err = str(policyUnknownHost); err != nil {

@@ -3,7 +3,7 @@ package agent
 import (
 	"context"
 	"crypto"
-	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -20,16 +20,22 @@ import (
 	"github.com/vexxhost/certssh/internal/backend"
 	"github.com/vexxhost/certssh/internal/config"
 	"github.com/vexxhost/certssh/internal/hostca"
+	"github.com/vexxhost/certssh/internal/keytype"
 	"github.com/vexxhost/certssh/internal/profile"
 	"github.com/vexxhost/certssh/internal/session"
 	"github.com/vexxhost/certssh/internal/tpmkey"
 )
 
-// keyStorage is where the context's key goes, from agent.key and the
-// context's key setting.
-func (a *Agent) keyStorage(cs *contextState) string {
-	cfg, _, _ := a.snapshot()
-	return cfg.KeyFor(cs.cfg)
+// keySettings is which key a context gets, from agent.key, agent.key_type and
+// the context's own key and key_type.
+type keySettings struct {
+	storage string
+	typ     keytype.Type
+}
+
+func keySettingsFor(cfg *config.Config, c *config.Context) (keySettings, error) {
+	typ, err := cfg.KeyTypeFor(c)
+	return keySettings{storage: cfg.KeyFor(c), typ: typ}, err
 }
 
 // Close deletes the agent's keys, removing TPM keys from the TPM. Call it
@@ -74,8 +80,8 @@ func (e *certEntry) validAt(t time.Time) bool {
 }
 
 type deniedEntry struct {
-	until  time.Time
-	reason string
+	until time.Time
+	err   error
 }
 
 // contextState is everything the agent keeps for one context: the session
@@ -92,8 +98,11 @@ type contextState struct {
 	session    *backend.Session
 	sessionMod time.Time
 	identity   string
+	settings   keySettings // for the next key
 	key        ssh.Signer
 	keyStorage string // config.KeyMemory or config.KeyTPM
+	keyType    string // the configured type, which a P-256 key in the TPM stands in for
+	keyWarning string // what is wrong with the key, or why there is none
 	tpm        tpmKey // the key, when it is in the TPM
 	certs      map[string]*certEntry
 	denied     map[string]deniedEntry
@@ -174,7 +183,20 @@ func (cs *contextState) dropKeyLocked() {
 	if cs.tpm != nil {
 		_ = cs.tpm.Delete()
 	}
-	cs.key, cs.keyStorage, cs.tpm = nil, "", nil
+	cs.key, cs.keyStorage, cs.keyType, cs.keyWarning, cs.tpm = nil, "", "", "", nil
+}
+
+// configureKeyLocked sets which key the context gets. A key that no longer
+// fits is replaced, along with what the CA answered for it.
+func (cs *contextState) configureKeyLocked(want keySettings) {
+	cs.settings = want
+	if cs.key == nil {
+		cs.keyWarning = ""
+	} else if !keyFits(cs.keyStorage, want.storage) || cs.keyType != want.typ.Name {
+		cs.dropKeyLocked()
+		cs.certs = map[string]*certEntry{}
+		cs.denied = map[string]deniedEntry{}
+	}
 }
 
 // tpmKey is a key in the TPM, which has to be deleted from it.
@@ -183,13 +205,33 @@ type tpmKey interface {
 	Delete() error
 }
 
-// newTPMKey creates a TPM key; tests replace it.
-var newTPMKey = func() (tpmKey, error) {
-	k, err := tpmkey.New()
+// newTPMKey creates an ECDSA key in the TPM; tests replace it.
+var newTPMKey = func(curve elliptic.Curve) (tpmKey, error) {
+	k, err := tpmkey.New(curve)
 	if err != nil {
 		return nil, err
 	}
 	return k, nil
+}
+
+// createTPMKey creates a key of the given type in the TPM. Only when the TPM
+// reports that it does not support P-384 is the key P-256 instead, with a
+// warning to show. Any other failure is returned.
+func createTPMKey(t keytype.Type) (k tpmKey, warning string, err error) {
+	if t.Curve == nil {
+		return nil, "", fmt.Errorf("a TPM cannot hold %s keys; set key_type to %s, or key to %s", t.Name, keytype.ECDSAP384.Name, config.KeyMemory)
+	}
+	k, err = newTPMKey(t.Curve)
+	if err == nil || t.Name != keytype.ECDSAP384.Name || !errors.Is(err, tpmkey.ErrUnsupported) {
+		return k, "", err
+	}
+	weaker := keytype.ECDSAP256
+	k, werr := newTPMKey(weaker.Curve)
+	if werr != nil {
+		return nil, "", fmt.Errorf("%s: %w; %s: %w", t.Name, err, weaker.Name, werr)
+	}
+	return k, fmt.Sprintf("this TPM does not support %s, so the key is the weaker %s; set key to %s for %s without the TPM",
+		t.Name, weaker.Name, config.KeyMemory, t.Name), nil
 }
 
 // keyFits reports whether a key kept in have still matches agent.key want.
@@ -197,37 +239,40 @@ func keyFits(have, want string) bool {
 	return have == want || (want == config.KeyTPMPreferred && have == config.KeyTPM)
 }
 
-// keyLocked returns the context's key, creating it where storage says: in
+// keyLocked returns the context's key, creating it where its settings say: in
 // memory, in the TPM, or in the TPM if possible (logging why not).
-func (cs *contextState) keyLocked(storage string, log *slog.Logger) (ssh.Signer, error) {
+func (cs *contextState) keyLocked(log *slog.Logger) (ssh.Signer, error) {
 	if cs.key != nil {
 		return cs.key, nil
 	}
+	storage, typ := cs.settings.storage, cs.settings.typ
+	cs.keyWarning = ""
 	if storage == config.KeyTPM || storage == config.KeyTPMPreferred {
-		k, err := newTPMKey()
+		k, warning, err := createTPMKey(typ)
 		if err == nil {
 			s, serr := ssh.NewSignerFromSigner(k)
 			if serr == nil {
-				cs.key, cs.keyStorage, cs.tpm = s, config.KeyTPM, k
+				if warning != "" {
+					log.Warn(warning, "context", cs.name)
+				}
+				cs.key, cs.keyStorage, cs.keyType, cs.keyWarning, cs.tpm = s, config.KeyTPM, typ.Name, warning, k
 				return s, nil
 			}
 			_ = k.Delete()
 			err = serr
 		}
 		if storage == config.KeyTPM {
-			return nil, fmt.Errorf("creating the key in the TPM (agent.key is tpm): %w", err)
+			err = fmt.Errorf("creating the key in the TPM (agent.key is tpm): %w", err)
+			cs.keyWarning = err.Error()
+			return nil, err
 		}
 		log.Warn("no TPM key, keeping the key in memory instead", "context", cs.name, "error", err)
 	}
-	_, priv, err := ed25519.GenerateKey(randReader)
+	k, err := typ.Generate()
 	if err != nil {
 		return nil, err
 	}
-	k, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		return nil, err
-	}
-	cs.key, cs.keyStorage = k, config.KeyMemory
+	cs.key, cs.keyStorage, cs.keyType = k, config.KeyMemory, typ.Name
 	return k, nil
 }
 
@@ -295,7 +340,8 @@ func matchesAny(s string, patterns []string) bool {
 
 // ensureFirst returns a certificate for the first candidate principal the CA
 // will sign, moving on when one is refused. Refusals are remembered, so later
-// connections skip straight to the principal that worked.
+// connections skip straight to the principal that worked. A refusal of the
+// key itself holds for every principal, so it ends the search.
 func (a *Agent) ensureFirst(cs *contextState, candidates []string, host string) (*certEntry, error) {
 	var lastErr error
 	for _, p := range candidates {
@@ -303,7 +349,7 @@ func (a *Agent) ensureFirst(cs *contextState, candidates []string, host string) 
 		if err == nil {
 			return e, nil
 		}
-		if !errors.Is(err, backend.ErrDenied) {
+		if !errors.Is(err, backend.ErrDenied) || errors.Is(err, backend.ErrKeyRefused) {
 			return nil, err
 		}
 		lastErr = err
@@ -340,10 +386,10 @@ func (a *Agent) ensure(cs *contextState, principals []string, host string) (*cer
 	}
 	if d, ok := cs.denied[k]; ok && now.Before(d.until) {
 		cs.mu.Unlock()
-		return nil, fmt.Errorf("%w: %s", backend.ErrDenied, d.reason)
+		return nil, d.err
 	}
 	identity := cs.identity
-	key, err := cs.keyLocked(a.keyStorage(cs), a.log)
+	key, err := cs.keyLocked(a.log)
 	cs.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -352,7 +398,9 @@ func (a *Agent) ensure(cs *contextState, principals []string, host string) (*cer
 		return nil, backend.ErrSessionExpired
 	}
 
-	v, err, _ := cs.group.Do(identity+"|"+k, func() (any, error) {
+	// The key is part of it: a request for a replaced key must not answer for
+	// the new one.
+	v, err, _ := cs.group.Do(identity+"|"+ssh.FingerprintSHA256(key.PublicKey())+"|"+k, func() (any, error) {
 		cs.mu.Lock()
 		if e := cs.certs[k]; e != nil && e.validAt(a.now()) {
 			cs.mu.Unlock()
@@ -425,10 +473,17 @@ func (a *Agent) sign(cs *contextState, sess *backend.Session, key ssh.Signer, id
 	k := setKey(principals)
 	if err != nil {
 		if errors.Is(err, backend.ErrDenied) {
+			level := slog.LevelInfo
+			if errors.Is(err, backend.ErrKeyRefused) {
+				level = slog.LevelWarn
+				err = fmt.Errorf("%w; %s", err, keyRefusedHint(keytype.Of(key.PublicKey())))
+			}
 			cs.mu.Lock()
-			cs.denied[k] = deniedEntry{until: a.now().Add(deniedFor), reason: err.Error()}
+			if cs.key == key {
+				cs.denied[k] = deniedEntry{until: a.now().Add(deniedFor), err: err}
+			}
 			cs.mu.Unlock()
-			a.log.Info("CA refused to sign", "context", cs.name, "principals", k, "host", host, "error", err)
+			a.log.Log(ctx, level, "CA refused to sign", "context", cs.name, "principals", k, "host", host, "error", err)
 		}
 		return nil, err
 	}
@@ -437,14 +492,30 @@ func (a *Agent) sign(cs *contextState, sess *backend.Session, key ssh.Signer, id
 	}
 	e := &certEntry{context: cs.name, principals: principals, cert: cert, signer: key, signed: a.now()}
 	cs.mu.Lock()
-	if cs.identity == identity {
-		cs.certs[k] = e
-		delete(cs.denied, k)
+	if cs.identity != identity || cs.key != key {
+		cs.mu.Unlock()
+		return nil, errKeyReplaced
 	}
+	cs.certs[k] = e
+	delete(cs.denied, k)
 	cs.mu.Unlock()
 	a.log.Info("signed certificate", "context", cs.name, "principals", k, "serial", cert.Serial,
 		"key_id", cert.KeyId, "valid_before", certTime(cert.ValidBefore).Format(time.RFC3339), "host", host)
 	return e, nil
+}
+
+// errKeyReplaced is for a request that was in flight when a login or a
+// configuration change replaced the key it was for.
+var errKeyReplaced = errors.New("the agent replaced its key while the CA was signing; connect again")
+
+// keyRefusedHint says how to get a certificate after the signing role refused
+// the key. The agent never tries another type by itself.
+func keyRefusedHint(t keytype.Type) string {
+	other := "set agent.key_type (or key_type on the context) to a type it allows"
+	if t.Name == keytype.ECDSAP256.Name {
+		other = "set agent.key to memory, because this TPM does not support " + keytype.ECDSAP384.Name
+	}
+	return fmt.Sprintf("allow %s keys on the role by adding %s to its allowed_user_key_lengths, or %s", t.Name, t.RoleEntry, other)
 }
 
 // hostCAKeys returns the keys that sign this context's host certificates:

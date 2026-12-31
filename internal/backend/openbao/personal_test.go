@@ -1,15 +1,19 @@
 package openbao
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -164,6 +168,12 @@ func TestSignPersonal(t *testing.T) {
 	}
 	der, _ := x509.MarshalPKIXPublicKey(&r.PublicKey)
 	rsaPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	ec, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, _ = x509.MarshalPKIXPublicKey(&ec.PublicKey)
+	ecPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 	data := []byte("test authentication request")
 	for _, tc := range []struct {
 		format, kind, public, hash string
@@ -171,6 +181,7 @@ func TestSignPersonal(t *testing.T) {
 		private                    any
 	}{
 		{ssh.KeyAlgoED25519, "ed25519", base64.StdEncoding.EncodeToString(pub), "", 0, ed},
+		{ssh.KeyAlgoECDSA384, "ecdsa-p384", ecPEM, "sha2-384", 0, ec},
 		{ssh.KeyAlgoRSASHA256, "rsa-2048", rsaPEM, "sha2-256", agent.SignatureFlagRsaSha256, r},
 		{ssh.KeyAlgoRSASHA512, "rsa-2048", rsaPEM, "sha2-512", agent.SignatureFlagRsaSha512, r},
 	} {
@@ -182,6 +193,12 @@ func TestSignPersonal(t *testing.T) {
 			sig, err := signer.(ssh.AlgorithmSigner).SignWithAlgorithm(rand.Reader, data, tc.format)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.kind == "ecdsa-p384" { // Transit returns ASN.1, not the SSH encoding.
+				digest := sha512.Sum384(data)
+				if sig.Blob, err = ecdsa.SignASN1(rand.Reader, ec, digest[:]); err != nil {
+					t.Fatal(err)
+				}
 			}
 			b, s := runtimeBackend(t, "alice", func(req *http.Request) any {
 				if req.URL.Path == "/v1/ssh/keys/alice-work" {
@@ -197,7 +214,14 @@ func TestSignPersonal(t *testing.T) {
 				if body["key_version"] != float64(2) || body["input"] != base64.StdEncoding.EncodeToString(data) {
 					t.Errorf("bad request: %v", body)
 				}
-				if tc.hash == "" && len(body) != 2 || tc.hash != "" && (body["hash_algorithm"] != tc.hash || body["signature_algorithm"] != "pkcs1v15") {
+				want := map[string]any{"key_version": body["key_version"], "input": body["input"]}
+				if tc.hash != "" {
+					want["hash_algorithm"] = tc.hash
+				}
+				if tc.kind == "rsa-2048" {
+					want["signature_algorithm"] = "pkcs1v15"
+				}
+				if !maps.Equal(body, want) {
 					t.Errorf("wrong algorithm: %v", body)
 				}
 				return map[string]any{"key_version": 2, "signature": "vault:v2:" + base64.StdEncoding.EncodeToString(sig.Blob)}
@@ -211,7 +235,7 @@ func TestSignPersonal(t *testing.T) {
 				t.Fatalf("got %v, %v", got, err)
 			}
 			badFlags := []agent.SignatureFlags{0, agent.SignatureFlagRsaSha256 | agent.SignatureFlagRsaSha512}
-			if tc.kind == "ed25519" {
+			if tc.flags == 0 {
 				badFlags[0] = agent.SignatureFlagRsaSha256
 			}
 			for _, flags := range badFlags {

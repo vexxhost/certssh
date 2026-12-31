@@ -8,7 +8,7 @@ import (
 func TestPolicyConfig(t *testing.T) {
 	c, err := policyConfig(map[string]any{
 		policyAddress: "https://openbao.example.com", policyMount: "entra",
-		policyLoginOnDemand: uint64(0), policyKeyStorage: "tpm-preferred",
+		policyLoginOnDemand: uint64(0), policyKeyStorage: "tpm-preferred", policyKeyType: "ed25519",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -21,11 +21,11 @@ func TestPolicyConfig(t *testing.T) {
 		t.Fatalf("login %+v", l)
 	}
 	// A disabled policy enforces off, which a plain false could not.
-	if c.Agent.LoginOnDemand == nil || *c.Agent.LoginOnDemand || c.Agent.Key != "tpm-preferred" {
+	if c.Agent.LoginOnDemand == nil || *c.Agent.LoginOnDemand || c.Agent.Key != "tpm-preferred" || c.Agent.KeyType != "ed25519" {
 		t.Fatalf("agent %+v", c.Agent)
 	}
-	if fields := setFields(c.Agent); len(fields) != 2 {
-		t.Fatalf("enforced agent fields %v, want login_on_demand and key", fields)
+	if fields := setFields(c.Agent); len(fields) != 3 {
+		t.Fatalf("enforced agent fields %v, want login_on_demand, key and key_type", fields)
 	}
 }
 

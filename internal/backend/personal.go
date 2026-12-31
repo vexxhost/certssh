@@ -2,11 +2,26 @@ package backend
 
 import (
 	"context"
+	"fmt"
 	"regexp"
+	"slices"
+	"strings"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
+
+// PersonalKeyTypes are the Transit key types a new personal key can have, the
+// default first.
+var PersonalKeyTypes = []string{"ecdsa-p384", "ed25519", "rsa-2048", "rsa-3072", "rsa-4096"}
+
+// CheckPersonalKeyType refuses types that are not in PersonalKeyTypes.
+func CheckPersonalKeyType(name string) error {
+	if slices.Contains(PersonalKeyTypes, name) {
+		return nil
+	}
+	return fmt.Errorf("key type %q must be one of %s", name, strings.Join(PersonalKeyTypes, ", "))
+}
 
 // PersonalKey is public metadata for a single version of an owner's remote key.
 type PersonalKey struct {

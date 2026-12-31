@@ -3,7 +3,9 @@ package openbao
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rsa"
 	"errors"
 	"fmt"
@@ -32,20 +34,22 @@ func (b *Backend) ImportPersonal(ctx context.Context, s *backend.Session, name s
 		if len(k) == ed25519.PrivateKeySize && k.Equal(ed25519.NewKeyFromSeed(k.Seed())) {
 			return b.createPersonal(ctx, s, name, "ed25519", k)
 		}
+	case *ecdsa.PrivateKey:
+		if k != nil && k.Curve == elliptic.P384() {
+			return b.createPersonal(ctx, s, name, "ecdsa-p384", k)
+		}
 	case *rsa.PrivateKey:
 		if k != nil && k.N != nil && k.Validate() == nil {
 			return b.createPersonal(ctx, s, name, fmt.Sprintf("rsa-%d", k.N.BitLen()), k)
 		}
 	}
-	return backend.PersonalKey{}, errors.New("expected a valid Ed25519 or RSA private key")
+	return backend.PersonalKey{}, errors.New("expected a valid ECDSA P-384, Ed25519 or RSA private key")
 }
 
 func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, keyType string, private crypto.Signer) (backend.PersonalKey, error) {
 	var zero backend.PersonalKey
-	switch keyType {
-	case "ed25519", "rsa-2048", "rsa-3072", "rsa-4096":
-	default:
-		return zero, errors.New("key type must be ed25519, rsa-2048, rsa-3072 or rsa-4096")
+	if err := backend.CheckPersonalKeyType(keyType); err != nil {
+		return zero, err
 	}
 	owner, err := b.keyOwner(ctx, s, name)
 	if err != nil {
@@ -92,7 +96,17 @@ func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, 
 	}
 	resp, err := c.Logical().WriteWithContext(ctx, path, params)
 	if err != nil {
-		return zero, fmt.Errorf("creating Transit key %q: %w", name, b.classify(ctx, s, err))
+		err = b.classify(ctx, s, err)
+		if errors.Is(err, backend.ErrDenied) {
+			err = fmt.Errorf("%w; the policy must allow Transit type %q", err, keyType)
+			if keyType == "ecdsa-p384" {
+				err = fmt.Errorf(`%w, and hash_algorithm "sha2-384" to sign with it`, err)
+			}
+			if private == nil {
+				err = fmt.Errorf("%w, or choose another type with -type", err)
+			}
+		}
+		return zero, fmt.Errorf("creating Transit key %q: %w", name, err)
 	}
 	// Transit can return success with a warning for an existing key.
 	if resp != nil && len(resp.Warnings) != 0 {
@@ -118,8 +132,11 @@ func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, 
 }
 
 func matchesPersonalType(public ssh.PublicKey, keyType string) bool {
-	if keyType == "ed25519" {
+	switch keyType {
+	case "ed25519":
 		return public.Type() == ssh.KeyAlgoED25519
+	case "ecdsa-p384":
+		return public.Type() == ssh.KeyAlgoECDSA384
 	}
 	pub, ok := public.(ssh.CryptoPublicKey)
 	if !ok {

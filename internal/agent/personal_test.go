@@ -15,6 +15,7 @@ import (
 
 	"github.com/vexxhost/certssh/internal/backend"
 	"github.com/vexxhost/certssh/internal/config"
+	"github.com/vexxhost/certssh/internal/keytype"
 )
 
 type personalBackend struct {
@@ -75,7 +76,22 @@ func personalEnv(t *testing.T) (*env, *personalBackend) {
 
 func TestPersonalOpenSSH(t *testing.T) {
 	requireSSH(t)
-	e, p := personalEnv(t)
+	t.Run("ed25519", func(t *testing.T) {
+		e, p := personalEnv(t)
+		checkPersonalOpenSSH(t, e, p)
+	})
+	t.Run("ecdsa-p384", func(t *testing.T) {
+		e, p := personalEnv(t)
+		var err error
+		if p.key, err = keytype.ECDSAP384.Generate(); err != nil {
+			t.Fatal(err)
+		}
+		checkPersonalOpenSSH(t, e, p)
+	})
+}
+
+func checkPersonalOpenSSH(t *testing.T, e *env, p *personalBackend) {
+	t.Helper()
 	srv, _ := e.server([]string{"outside"}, "", p.key.PublicKey(), true)
 	if err := e.ssh(srv, "outside"); err != nil {
 		t.Fatal(err)

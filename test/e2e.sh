@@ -3,6 +3,9 @@
 # servers trust them, and plain ssh gets the right certificate for each host
 # from the certssh agent with nothing but SSH_AUTH_SOCK set.
 #
+# The user CA starts out Ed25519 and signs the agent's P-384 keys, then moves to
+# P-384 the way the README describes. The host CA is P-384.
+#
 # Requires: bao (or BAO_BIN), sshd, ssh, ssh-add, ssh-keygen, curl, jq, go.
 # Runs unprivileged; sshd listens on high ports and logs in as the current user.
 set -euo pipefail
@@ -56,13 +59,18 @@ wait_http "$BAO_ADDR/v1/sys/health"
 bao() { "$BAO_BIN" "$@"; }
 
 echo "== configuring user and host CAs"
-for m in ssh-client-signer ssh-host-signer; do
-  bao secrets enable -path=$m ssh >/dev/null
-  bao write -field=public_key $m/config/ca generate_signing_key=true key_type=ssh-ed25519 >"$WORK/$m.pub"
-done
-jq -n '{key_type: "ca", allow_user_certificates: true, allowed_users: "env:infra,env:public",
-  default_extensions: {"permit-pty": ""}, allowed_extensions: "permit-pty", ttl: "1h",
-  key_id_format: "{{token_display_name}}"}' | bao write ssh-client-signer/roles/human - >/dev/null
+create_ca() { # mount key_type
+  bao secrets enable -path="$1" ssh >/dev/null
+  bao write -field=public_key "$1/config/ca" generate_signing_key=true key_type="$2" >"$WORK/$1.pub"
+}
+create_ca ssh-client-signer ssh-ed25519
+create_ca ssh-host-signer ecdsa-sha2-nistp384
+write_role() { # allowed_user_key_lengths as JSON
+  jq -n --argjson lengths "$1" '{key_type: "ca", allow_user_certificates: true, allowed_users: "env:infra,env:public",
+    default_extensions: {"permit-pty": ""}, allowed_extensions: "permit-pty", ttl: "1h",
+    key_id_format: "{{token_display_name}}", allowed_user_key_lengths: $lengths}' | bao write ssh-client-signer/roles/human - >/dev/null
+}
+write_role '{}'
 bao write ssh-host-signer/roles/host key_type=ca allow_host_certificates=true \
   allowed_domains='*' allow_bare_domains=true allow_subdomains=true ttl=24h \
   allowed_extensions=certssh-principals@vexxhost.com >/dev/null
@@ -73,7 +81,8 @@ path "ssh-client-signer/sign/human" {
   allowed_parameters  = { "valid_principals" = ["env:infra"], "*" = [] }
 }
 EOF
-USER_TOKEN=$(bao token create -display-name=alice -policy=ssh-infra -ttl=1h -field=token)
+user_token() { bao token create -display-name=alice -policy=ssh-infra -ttl=1h -field=token; }
+USER_TOKEN=$(user_token)
 
 start_sshd() { # name principal [principals to list in the host certificate]
   local name=$1 principal=$2 listed=${3:-} port
@@ -138,7 +147,7 @@ env -u BAO_TOKEN "$WORK/certssh" login -method token -token "$USER_TOKEN" -profi
   -host-ca-patterns 'infra-*,public-*' "$BAO_ADDR" \
   >"$WORK/login.log" 2>&1 || fail "login failed"
 grep -q "Logged in to 127.0.0.1 as token-alice" "$WORK/login.log" || fail "unexpected login output"
-grep -q '^@cert-authority infra-\*,public-\* ssh-ed25519 .* certssh:127.0.0.1$' "$HOME/.ssh/known_hosts" \
+grep -q '^@cert-authority infra-\*,public-\* ecdsa-sha2-nistp384 .* certssh:127.0.0.1$' "$HOME/.ssh/known_hosts" \
   || fail "host CA not trusted in known_hosts"
 
 # Plain ssh: only SSH_AUTH_SOCK points at certssh. Strict host key checking
@@ -153,9 +162,12 @@ signs() { certssh status -json | jq -r .signs; }
 
 echo "== ssh to infra-1 gets the env:infra certificate its host certificate asks for"
 plain_ssh infra-1 "$INFRA_PORT" || fail "ssh to infra-1 failed"
-grep -q "Accepted publickey for $USER_NAME .*ED25519-CERT.*ID token-alice" "$WORK/infra-1-sshd.log" \
-  || fail "infra-1 did not log the certificate login"
-SSH_AUTH_SOCK="$SOCK" ssh-add -L | ssh-keygen -L -f - | grep -q 'env:infra' || fail "ssh-add -L does not show the certificate"
+last_login() { grep "Accepted publickey for $USER_NAME " "$WORK/infra-1-sshd.log" | tail -n 1; }
+last_login | grep -q "ECDSA-CERT .*ID token-alice .*CA ED25519 " \
+  || fail "infra-1 did not log a login with an ECDSA key signed by the Ed25519 CA"
+SSH_AUTH_SOCK="$SOCK" ssh-add -L | ssh-keygen -L -f - >"$WORK/cert.txt"
+grep -q 'env:infra' "$WORK/cert.txt" || fail "ssh-add -L does not show the certificate"
+grep -q 'Type: ecdsa-sha2-nistp384-cert-v01@openssh.com user certificate' "$WORK/cert.txt" || fail "the key is not P-384"
 
 echo "== ssh to public-1 is refused by policy, and the refusal is remembered"
 plain_ssh public-1 "$PUBLIC_PORT" && fail "public-1 accepted a principal the policy forbids"
@@ -171,6 +183,43 @@ for p in "${pids[@]}"; do wait "$p" || fail "a parallel ssh failed"; done
 
 certssh status >"$WORK/status.txt" || fail "status failed"
 grep -q 'env:infra' "$WORK/status.txt" || fail "status does not list the certificate"
+
+login_again() { # a new token, so a new key and certificate
+  USER_TOKEN=$(user_token)
+  env -u BAO_TOKEN "$WORK/certssh" login -method token -token "$USER_TOKEN" >"$WORK/login.log" 2>&1 || fail "login failed"
+}
+
+echo "== the user CA moves to P-384: trust both, switch, remove the old one"
+OLD_ISSUER=$(bao read -field=default ssh-client-signer/config/issuers)
+bao write -field=public_key ssh-client-signer/issuers/import/p384 \
+  generate_signing_key=true key_type=ecdsa-sha2-nistp384 >>"$WORK/ssh-client-signer.pub"
+login_again
+plain_ssh infra-1 "$INFRA_PORT" || fail "ssh failed with both CAs trusted"
+last_login | grep -q "CA ED25519 " || fail "the new CA was used before the switch"
+bao write ssh-client-signer/config/issuers default=p384 >/dev/null
+login_again
+plain_ssh infra-1 "$INFRA_PORT" || fail "ssh failed after switching to the P-384 CA"
+last_login | grep -q "ECDSA-CERT .*CA ECDSA " || fail "the certificate is not from the P-384 CA"
+bao delete "ssh-client-signer/issuer/$OLD_ISSUER" >/dev/null
+sed -i.old /^ssh-ed25519/d "$WORK/ssh-client-signer.pub"
+login_again
+plain_ssh infra-1 "$INFRA_PORT" || fail "ssh failed after removing the Ed25519 CA"
+
+echo "== a role that allows only Ed25519 refuses the key, with no retry as another type"
+write_role '{"ed25519": 0}'
+login_again
+before=$(signs)
+plain_ssh infra-1 "$INFRA_PORT" && fail "ssh worked although the role refuses P-384"
+[ "$(signs)" = $((before + 1)) ] || fail "expected one refused request, got $(($(signs) - before))"
+certssh status -json | jq -e '.contexts[0] | .key_type == "ecdsa-p384" and
+  (.denied[0].reason | contains("agent.key_type") and contains("allowed_user_key_lengths"))' >/dev/null \
+  || fail "status does not explain the refusal"
+
+echo "== key_type: ed25519 on the context makes that role work"
+sed -i.old 's/^\( *\)address:.*/&\n\1key_type: ed25519/' "$HOME/.config/certssh/config.yaml"
+login_again
+plain_ssh infra-1 "$INFRA_PORT" || fail "ssh with key_type ed25519 failed"
+last_login | grep -q "ED25519-CERT .*CA ECDSA " || fail "the key is not Ed25519"
 
 echo "== logout revokes the token and drops the certificate"
 certssh logout >/dev/null || fail "logout failed"

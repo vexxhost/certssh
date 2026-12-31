@@ -70,8 +70,9 @@ certificate, a profile file maps host names to principals (see
 [Configuration](#configuration)). When a certificate carries a list, it wins.
 
 By default, certssh generates the certificate's private key in memory at
-login. Certificates live as long as the CA allows. Logging in again replaces
-the key, and `certssh logout` revokes the token and drops the session.
+login, as [ECDSA P-384](#key-types). Certificates live as long as the CA allows.
+Logging in again replaces the key, and `certssh logout` revokes the token and
+drops the session.
 
 ## Your own keys keep working
 
@@ -316,7 +317,10 @@ agent:
   allow_forwarded: false           # sign for connections through a forwarded agent
   login_on_demand: false           # open the browser to log in when a host needs a certificate and there is no session
   key: memory                      # where the agent keeps its key: memory, or on Windows tpm or tpm-preferred
+  key_type: ecdsa-p384             # the type of that key: ecdsa-p384 or ed25519
 ```
+
+A context's own `key` and `key_type` override the ones under `agent`.
 
 A profile file maps host names to principals, for hosts whose certificates
 do not list them:
@@ -390,7 +394,7 @@ name and removes host key prompts.
 
 ```sh
 bao secrets enable -path=ssh-client-signer ssh
-bao write ssh-client-signer/config/ca generate_signing_key=true key_type=ssh-ed25519
+bao write ssh-client-signer/config/ca generate_signing_key=true key_type=ecdsa-sha2-nistp384
 bao write ssh-client-signer/roles/human - <<'EOF'
 {"key_type": "ca", "allow_user_certificates": true, "allowed_users": "env:prod,env:staging",
  "default_extensions": {"permit-pty": ""}, "allowed_extensions": "permit-pty",
@@ -398,7 +402,7 @@ bao write ssh-client-signer/roles/human - <<'EOF'
 EOF
 
 bao secrets enable -path=ssh-host-signer ssh
-bao write ssh-host-signer/config/ca generate_signing_key=true key_type=ssh-ed25519
+bao write ssh-host-signer/config/ca generate_signing_key=true key_type=ecdsa-sha2-nistp384
 bao write ssh-host-signer/roles/host key_type=ca allow_host_certificates=true \
   allowed_domains='*' allow_bare_domains=true allow_subdomains=true ttl=2160h \
   allowed_extensions=certssh-principals@vexxhost.com
@@ -423,16 +427,91 @@ AuthorizedPrincipalsFile /etc/ssh/principals/%u
 HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
 ```
 
+The `local` backend signs with a CA key you create yourself:
+`ssh-keygen -t ecdsa -b 384 -f user_ca`.
+
 To revoke certificates before they expire, see
 [ssh-krl](https://github.com/vexxhost/ssh-krl).
+
+### Key types
+
+The agent creates an ECDSA P-384 key for its certificates. Set
+`agent.key_type: ed25519`, or `key_type: ed25519` on one context, to use
+Ed25519 instead. The type of the CA's own key does not matter: an Ed25519 CA
+can sign P-384 keys, and certssh keeps accepting Ed25519 CAs and host
+certificates. [Personal keys](docs/personal-keys.md) have their own type, chosen
+when each one is generated.
+
+NIST [deprecated](https://csrc.nist.gov/news/2026/accelerating-cryptographic-algorithm-transition)
+elliptic curves smaller than 384 bits, including P-256 and Ed25519, on December
+30, 2026. After December 31, 2027 it disallows them, except for verifying
+signatures and recomputing keys for information that is already protected.
+P-384 is a stopgap. It is not post-quantum, and NIST deprecates it too after
+December 31, 2028.
+
+A signing role without `allowed_user_key_lengths` accepts every type. **If your
+role sets it, it must allow P-384**, with `"ec": 384`:
+
+```json
+"allowed_user_key_lengths": {"ec": 384, "ed25519": 0}
+```
+
+Writing a role resets the fields you leave out, so change it from a full copy:
+
+```sh
+bao read -format=json ssh-client-signer/roles/human | jq .data > role.json
+# edit allowed_user_key_lengths in role.json
+bao write ssh-client-signer/roles/human @role.json
+```
+
+Hosts whose sshd sets `PubkeyAcceptedAlgorithms` must include
+`ecdsa-sha2-nistp384-cert-v01@openssh.com`. For a P-384 CA, a host that sets
+`CASignatureAlgorithms` needs `ecdsa-sha2-nistp384` there. Both are on by default.
+
+When a role refuses the key, `certssh status` and the agent's log say so, and the
+agent does not try another type. Log in again after changing the role. After
+changing the setting, run `certssh login` or restart the agent.
+
+On Windows, a key in the TPM (`agent.key: tpm` or `tpm-preferred`) is P-384 when
+the TPM supports it. Otherwise it is P-256, with a warning in `certssh status` and
+the log, and the role must allow it: `"ec": [256, 384]`. TPMs cannot hold Ed25519
+keys, so with `key_type: ed25519`, `tpm-preferred` keeps the key in memory and
+`tpm` gets no certificates.
+
+### Moving from an Ed25519 CA
+
+Trust the new CA next to the old one, switch, then remove the old one. OpenBao
+can hold both in one mount, so clients need no change:
+
+1. Create the new CA and append its public key to `TrustedUserCAKeys` on every
+   host, which takes one key per line:
+
+   ```sh
+   bao read -field=default ssh-client-signer/config/issuers    # note the old issuer's ID
+   bao write -field=public_key ssh-client-signer/issuers/import/p384 \
+     generate_signing_key=true key_type=ecdsa-sha2-nistp384
+   ```
+
+2. Issue from it: `bao write ssh-client-signer/config/issuers default=p384`. A role
+   with its own `issuer_ref` needs that changed instead.
+3. Once the last certificate from the old CA has expired, remove the old key
+   from the hosts and run `bao delete ssh-client-signer/issuer/<old ID>`.
+
+Vault has one CA per mount. Enable a second mount with a P-384 CA and the same
+roles and policies, trust both on the hosts, and set `ca.user` to the new mount.
+
+For a host CA, clients are the ones that trust it. `certssh login` replaces the
+host CA in the user's known_hosts with the mount's current one, so keep a
+`@cert-authority ... certssh:<context>` line for each CA in the
+[system known_hosts file](#system-configuration) until every host has a
+certificate from the new one.
 
 ## Security
 
 - The certificate's private key exists only in the agent's memory. On Windows,
-  `agent.key: tpm` creates it in the TPM instead (ECDSA P-256, which TPMs
-  implement and OpenSSH has accepted since 5.7), where it can be used but not
-  read or copied off the device; `tpm-preferred` falls back to memory on
-  machines without a TPM 2.0. A context's `key` setting overrides
+  `agent.key: tpm` creates it in the TPM instead ([P-384 or P-256](#key-types)),
+  where it can be used but not read or copied off the device; `tpm-preferred`
+  falls back to memory on machines without a TPM 2.0. A context's `key` setting overrides
   `agent.key`. The TPM key is deleted when you log in again, log out, or the
   agent stops.
 - Session tokens are stored mode 0600 under `~/.config/certssh/sessions/`.
