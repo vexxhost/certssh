@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/vexxhost/certssh/internal/backend"
 	"github.com/vexxhost/certssh/internal/config"
 	"github.com/vexxhost/certssh/internal/keytype"
 	"github.com/vexxhost/certssh/internal/tpmkey"
@@ -172,4 +174,71 @@ func TestEd25519NeverComesFromTheTPM(t *testing.T) {
 	if st := contextStatus(e); st.KeyType != "ed25519" || st.KeyStorage != config.KeyMemory {
 		t.Fatalf("status %+v", st)
 	}
+}
+
+// falling sets agent.key with key_type_fallback on, for a role that allows the
+// given types.
+func falling(e *env, storage string, allowed ...string) *roleCA {
+	ca := &roleCA{allowed: allowed}
+	useRole(e, ca)
+	cs := e.agent.contexts["test"]
+	cs.mu.Lock()
+	cs.configureKeyLocked(keySettings{storage: storage, typ: keytype.ECDSAP384, fallback: true})
+	cs.mu.Unlock()
+	return ca
+}
+
+func TestTPMNeverFallsBackToMemory(t *testing.T) {
+	f := &fakeTPM{}
+	f.install(t)
+	e := newEnv(t, nil)
+	ca := falling(e, config.KeyTPM, edKey)
+	_, err := e.sign("env:infra")
+	if !errors.Is(err, backend.ErrKeyRefused) || !strings.Contains(err.Error(), `"ec": 384`) || !strings.Contains(err.Error(), "a TPM cannot hold") {
+		t.Fatalf("got %v", err)
+	}
+	ca.expect(t, p384)
+	st := contextStatus(e)
+	if cs := e.agent.contexts["test"]; cs.fallback != nil || st.KeyStorage != config.KeyTPM || st.KeyType != "ecdsa-p384" {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+func TestTPMPreferredFallsBackToMemoryAndReturns(t *testing.T) {
+	f := &fakeTPM{}
+	f.install(t)
+	e := newEnv(t, nil)
+	now := time.Now()
+	e.agent.now = func() time.Time { return now }
+	ca := falling(e, config.KeyTPMPreferred, edKey)
+	e.mustSign("env:infra", edKey)
+	if st := contextStatus(e); st.KeyStorage != config.KeyMemory || !strings.Contains(st.KeyWarning, "in memory instead of the TPM") {
+		t.Fatalf("status %+v", st)
+	}
+	ca.allowed = []string{p384}
+	now = now.Add(fallbackFor)
+	e.mustSign("env:infra", p384)
+	if st := contextStatus(e); st.KeyStorage != config.KeyTPM || st.KeyWarning != "" || f.created != 1 {
+		t.Fatalf("created %d, status %+v", f.created, st)
+	}
+
+	// Switching to tpm drops what is in memory.
+	ca.allowed = []string{edKey}
+	e.mustSign("env:infra", edKey)
+	falling(e, config.KeyTPM, edKey)
+	if st := contextStatus(e); st.KeyStorage != config.KeyTPM || len(st.Certificates) != 0 {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+// Refusing the P-256 key of a TPM without P-384 says nothing about P-384.
+func TestRefusedP256DoesNotFallBack(t *testing.T) {
+	f := &fakeTPM{failP384: tpmkey.ErrUnsupported}
+	f.install(t)
+	e := newEnv(t, nil)
+	ca := falling(e, config.KeyTPMPreferred, p384, edKey)
+	if _, err := e.sign("env:infra"); !errors.Is(err, backend.ErrKeyRefused) || !strings.Contains(err.Error(), "set agent.key to memory") {
+		t.Fatalf("got %v", err)
+	}
+	ca.expect(t, ssh.KeyAlgoECDSA256)
 }

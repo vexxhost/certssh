@@ -76,7 +76,10 @@ type Context struct {
 	// Key overrides agent.key for this context.
 	Key string `yaml:"key,omitempty"`
 	// KeyType overrides agent.key_type for this context.
-	KeyType       string        `yaml:"key_type,omitempty"`
+	KeyType string `yaml:"key_type,omitempty"`
+	// KeyTypeFallback overrides agent.key_type_fallback for this context.
+	KeyTypeFallback *bool `yaml:"key_type_fallback,omitempty"`
+
 	Local         *Local        `yaml:"local,omitempty"`
 	PersonalKeys  *PersonalKeys `yaml:"personal_keys,omitempty"`
 	DelegatedKeys *PersonalKeys `yaml:"delegated_keys,omitempty"`
@@ -196,6 +199,10 @@ type Agent struct {
 	// KeyType is the type of key the agent creates for its certificates:
 	// ecdsa-p384 (the default) or ed25519.
 	KeyType string `yaml:"key_type,omitempty"`
+	// KeyTypeFallback lets the agent use an Ed25519 key while a signing role
+	// refuses P-384. Unset, it is on only where no key_type is set. A
+	// transition aid to remove in 1.0.
+	KeyTypeFallback *bool `yaml:"key_type_fallback,omitempty"`
 	// LoginOnDemand has the agent open the browser to log in when a host
 	// needs a certificate and there is no usable session. A pointer, so a
 	// system file or policy can enforce false as well as true.
@@ -571,6 +578,21 @@ func (c *Config) KeyTypeFor(ctx *Context) (keytype.Type, error) {
 		name = ctx.KeyType
 	}
 	return keytype.Parse(name)
+}
+
+// KeyTypeFallbackFor reports whether a context may use an Ed25519 key while
+// its signing role refuses P-384. The most specific key_type_fallback decides;
+// without one, choosing a key_type anywhere means that type and no other.
+func (c *Config) KeyTypeFallbackFor(ctx *Context) bool {
+	if ctx == nil {
+		ctx = &Context{}
+	}
+	for _, set := range []*bool{ctx.KeyTypeFallback, c.Agent.KeyTypeFallback} {
+		if set != nil {
+			return *set
+		}
+	}
+	return ctx.KeyType == "" && c.Agent.KeyType == ""
 }
 
 func (ctx *Context) validate() error {

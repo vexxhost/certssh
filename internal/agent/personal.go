@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -17,9 +18,10 @@ import (
 // A connection remembers the immutable public set it offered. Replacing the
 // pointer invalidates pending requests, even when the next owner has the same key.
 type personalSet struct {
-	keys  []backend.PersonalKey
-	state string
-	until time.Time
+	keys     []backend.PersonalKey
+	warnings []string
+	state    string
+	until    time.Time
 }
 
 func (a *Agent) personalContext() *contextState {
@@ -91,8 +93,8 @@ func (a *Agent) refreshPersonal(cs *contextState, direct bool) *personalSet {
 			}
 		}
 	}
-	keys, err := provider.PersonalKeys(ctx, sess)
-	result := &personalSet{keys: keys, state: "ready", until: a.now().Add(time.Minute)}
+	keys, warnings, err := provider.PersonalKeys(ctx, sess)
+	result := &personalSet{keys: keys, warnings: warnings, state: "ready", until: a.now().Add(time.Minute)}
 	if err != nil {
 		result = &personalSet{state: "discovery failed", until: a.now().Add(time.Minute)}
 		a.log.Warn("personal key discovery failed; check certssh keys list", "context", cs.name)
@@ -104,6 +106,12 @@ func (a *Agent) refreshPersonal(cs *contextState, direct bool) *personalSet {
 		return &personalSet{state: "session changed"}
 	}
 	cs.personal = result
+	for _, w := range warnings {
+		if !slices.Contains(cs.personalWarned, w) { // once, not at every refresh
+			a.log.Warn(w, "context", cs.name)
+		}
+	}
+	cs.personalWarned = warnings
 	return result
 }
 

@@ -206,21 +206,65 @@ sed -i.old /^ssh-ed25519/d "$WORK/ssh-client-signer.pub"
 login_again
 plain_ssh infra-1 "$INFRA_PORT" || fail "ssh failed after removing the Ed25519 CA"
 
-echo "== a role that allows only Ed25519 refuses the key, with no retry as another type"
+expect_signs() { # number of new signing requests since $before
+  [ "$(signs)" = $((before + $1)) ] || fail "expected $1 signing requests, got $(($(signs) - before))"
+}
+context_status() { certssh status -json | jq -e ".contexts[0] | $1" >/dev/null; }
+
+echo "== a role that allows only Ed25519 gets an Ed25519 key by default, with a warning"
 write_role '{"ed25519": 0}'
 login_again
 before=$(signs)
+plain_ssh infra-1 "$INFRA_PORT" || fail "no fallback to Ed25519"
+last_login | grep -q "ED25519-CERT .*CA ECDSA " || fail "the fallback key is not Ed25519"
+expect_signs 2
+WARNING='context "127.0.0.1" uses an ed25519 key in memory because its signing role "human" refuses ecdsa-p384;'
+certssh status | grep -q "^WARNING  *$WARNING.*\"ec\": 384.*certssh 1.0 removes this fallback" || fail "no warning in status"
+grep -q 'level=WARN .*certssh 1.0 removes this fallback' "$WORK/agent.log" || fail "no warning in the log"
+SSH_AUTH_SOCK="$SOCK" ssh-add -D 2>/dev/null # drops the certificate, as if it had expired
+plain_ssh infra-1 "$INFRA_PORT" || fail "ssh failed the second time"
+expect_signs 3 # P-384 was not asked for again
+
+echo "== a refusal for another reason does not fall back"
+login_again
+before=$(signs)
+plain_ssh public-1 "$PUBLIC_PORT" && fail "public-1 accepted a principal the policy forbids"
+expect_signs 1
+context_status '.key_type == "ecdsa-p384" and .key_warning == null' || fail "a policy refusal changed the key"
+
+echo "== once the role allows P-384, it is used again without a new login"
+plain_ssh infra-1 "$INFRA_PORT" || fail "no fallback to Ed25519"
+write_role '{"ec": 384}'
+SSH_AUTH_SOCK="$SOCK" ssh-add -D 2>/dev/null
+plain_ssh infra-1 "$INFRA_PORT" || fail "ssh failed after the role changed"
+last_login | grep -q "ECDSA-CERT .*CA ECDSA " || fail "the key is not P-384"
+context_status '.key_type == "ecdsa-p384" and .key_warning == null' || fail "the warning is still there"
+
+echo "== key_type: ecdsa-p384 is strict"
+write_role '{"ed25519": 0}'
+CONFIG=$HOME/.config/certssh/config.yaml
+sed -i.old 's/^\( *\)address:.*/&\n\1key_type: ecdsa-p384/' "$CONFIG"
+login_again
+before=$(signs)
 plain_ssh infra-1 "$INFRA_PORT" && fail "ssh worked although the role refuses P-384"
-[ "$(signs)" = $((before + 1)) ] || fail "expected one refused request, got $(($(signs) - before))"
-certssh status -json | jq -e '.contexts[0] | .key_type == "ecdsa-p384" and
-  (.denied[0].reason | contains("agent.key_type") and contains("allowed_user_key_lengths"))' >/dev/null \
+expect_signs 1
+context_status '.key_type == "ecdsa-p384" and
+  (.denied[0].reason | contains("agent.key_type") and contains("allowed_user_key_lengths"))' \
   || fail "status does not explain the refusal"
 
-echo "== key_type: ed25519 on the context makes that role work"
-sed -i.old 's/^\( *\)address:.*/&\n\1key_type: ed25519/' "$HOME/.config/certssh/config.yaml"
+echo "== key_type_fallback: true turns the fallback back on"
+sed -i.old 's/^\( *\)key_type:.*/&\n\1key_type_fallback: true/' "$CONFIG"
 login_again
+plain_ssh infra-1 "$INFRA_PORT" || fail "no fallback with key_type_fallback"
+
+echo "== key_type: ed25519 needs no fallback"
+sed -i.old '/key_type_fallback:/d; s/key_type: .*/key_type: ed25519/' "$CONFIG"
+login_again
+before=$(signs)
 plain_ssh infra-1 "$INFRA_PORT" || fail "ssh with key_type ed25519 failed"
 last_login | grep -q "ED25519-CERT .*CA ECDSA " || fail "the key is not Ed25519"
+expect_signs 1
+context_status '.key_warning == null' || fail "unexpected warning"
 
 echo "== logout revokes the token and drops the certificate"
 certssh logout >/dev/null || fail "logout failed"

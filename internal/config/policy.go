@@ -23,6 +23,7 @@ const (
 	policyLoginOnDemand = "LoginOnDemand"
 	policyKeyStorage    = "KeyStorage"
 	policyKeyType       = "KeyType"
+	policyKeyFallback   = "KeyTypeFallback"
 	policyUnknownHost   = "UnknownHost"
 	policyTransitMount  = "PersonalTransitMount"
 	policyIndexMount    = "PersonalIndexMount"
@@ -32,7 +33,7 @@ const (
 // PolicyValues lists every value certssh reads from PolicyKey.
 var PolicyValues = []string{
 	policyAddress, policyMount, policyWAMClientID, policyWAMTenantID, policyWAMScope, policyWAMMount,
-	policyLoginOnDemand, policyKeyStorage, policyKeyType, policyUnknownHost,
+	policyLoginOnDemand, policyKeyStorage, policyKeyType, policyKeyFallback, policyUnknownHost,
 	policyTransitMount, policyIndexMount, policyOwnerField,
 }
 
@@ -103,13 +104,17 @@ func policyConfig(values map[string]any) (*Config, error) {
 		}
 		c.Contexts[c.Current].PersonalKeys = keys
 	}
-	if v, ok := values[policyLoginOnDemand]; ok {
-		n, ok := v.(uint64)
-		if !ok {
-			return nil, fmt.Errorf("%s must be a number (REG_DWORD)", policyLoginOnDemand)
+	for name, field := range map[string]**bool{
+		policyLoginOnDemand: &c.Agent.LoginOnDemand, policyKeyFallback: &c.Agent.KeyTypeFallback,
+	} {
+		if v, ok := values[name]; ok {
+			n, ok := v.(uint64)
+			if !ok {
+				return nil, fmt.Errorf("%s must be a number (REG_DWORD)", name)
+			}
+			on := n != 0
+			*field = &on
 		}
-		on := n != 0
-		c.Agent.LoginOnDemand = &on
 	}
 	if c.Agent.Key, err = str(policyKeyStorage); err != nil {
 		return nil, err

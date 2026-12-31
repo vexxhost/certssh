@@ -317,10 +317,12 @@ agent:
   allow_forwarded: false           # sign for connections through a forwarded agent
   login_on_demand: false           # open the browser to log in when a host needs a certificate and there is no session
   key: memory                      # where the agent keeps its key: memory, or on Windows tpm or tpm-preferred
-  key_type: ecdsa-p384             # the type of that key: ecdsa-p384 or ed25519
+  # key_type: ed25519              # the type of that key: ecdsa-p384 (the default) or ed25519
+  # key_type_fallback: false       # whether a role that refuses P-384 may get an Ed25519 key; see Key types
 ```
 
-A context's own `key` and `key_type` override the ones under `agent`.
+A context's own `key`, `key_type` and `key_type_fallback` override the ones under
+`agent`.
 
 A profile file maps host names to principals, for hosts whose certificates
 do not list them:
@@ -450,7 +452,7 @@ P-384 is a stopgap. It is not post-quantum, and NIST deprecates it too after
 December 31, 2028.
 
 A signing role without `allowed_user_key_lengths` accepts every type. **If your
-role sets it, it must allow P-384**, with `"ec": 384`:
+role sets it, allow P-384**, with `"ec": 384`:
 
 ```json
 "allowed_user_key_lengths": {"ec": 384, "ed25519": 0}
@@ -468,15 +470,48 @@ Hosts whose sshd sets `PubkeyAcceptedAlgorithms` must include
 `ecdsa-sha2-nistp384-cert-v01@openssh.com`. For a P-384 CA, a host that sets
 `CASignatureAlgorithms` needs `ecdsa-sha2-nistp384` there. Both are on by default.
 
-When a role refuses the key, `certssh status` and the agent's log say so, and the
-agent does not try another type. Log in again after changing the role. After
-changing the setting, run `certssh login` or restart the agent.
+#### When a role refuses P-384
+
+Until certssh 1.0, a role that does not allow P-384 yet still works by default.
+When OpenBao or Vault answers that the role does not accept the key's type or size,
+the agent asks once more with an Ed25519 key. No other failure does this: not a
+network error, an expired session, or a refused policy, principal or role.
+`certssh status` and the agent's log warn while a context uses the Ed25519 key, and
+name the role to change.
+
+The agent remembers the refusal for 15 minutes and uses the Ed25519 key without
+asking for P-384. The first certificate it needs after that, it asks for P-384
+again. So once the role allows P-384, the agent goes back to it by itself, when
+the certificate it holds expires. `certssh login` does it at once.
+
+`key_type_fallback` controls this, under `agent` or on one context:
+
+| `key_type` | `key_type_fallback` | When the role refuses P-384 |
+| --- | --- | --- |
+| not set | not set | Ed25519, with a warning |
+| `ecdsa-p384` | not set | no certificate |
+| not set or `ecdsa-p384` | `true` | Ed25519, with a warning |
+| not set or `ecdsa-p384` | `false` | no certificate |
+
+A context's `key_type_fallback` wins over the one under `agent`. Without either, a
+`key_type` in either place turns the fallback off. When there is no certificate,
+`certssh status` says how to fix the role; run `certssh login` after changing it.
+
+#### Keys in a TPM
 
 On Windows, a key in the TPM (`agent.key: tpm` or `tpm-preferred`) is P-384 when
 the TPM supports it. Otherwise it is P-256, with a warning in `certssh status` and
 the log, and the role must allow it: `"ec": [256, 384]`. TPMs cannot hold Ed25519
-keys, so with `key_type: ed25519`, `tpm-preferred` keeps the key in memory and
-`tpm` gets no certificates.
+keys, which decides what happens in the other cases:
+
+| | `tpm` | `tpm-preferred` |
+| --- | --- | --- |
+| The role refuses P-384 | no certificate, whatever `key_type_fallback` says | Ed25519 in memory, if the fallback is on |
+| The role refuses P-256, from a TPM without P-384 | no certificate | no certificate; use `key: memory` for P-384 |
+| `key_type: ed25519` | no certificate | Ed25519 in memory |
+
+certssh 0.9 always used P-256 in the TPM. **A role that allows `"ec": 256` for those
+devices needs `"ec": [256, 384]` before you upgrade them.**
 
 ### Moving from an Ed25519 CA
 

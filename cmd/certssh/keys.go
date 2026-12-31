@@ -148,9 +148,12 @@ func runKeys(g *globals, b backend.PersonalKeys, s *backend.Session, action, key
 		_, err = fmt.Fprintf(g.out, "owner: %s\n", owner)
 		return err
 	case "list", "public":
-		keys, err := b.PersonalKeys(ctx, s)
+		keys, warnings, err := b.PersonalKeys(ctx, s)
 		if err != nil {
 			return err
+		}
+		for _, w := range warnings {
+			fmt.Fprintln(g.errOut, "warning:", w)
 		}
 		for _, k := range keys {
 			if action == "list" {

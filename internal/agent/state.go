@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path"
 	"sort"
 	"strings"
@@ -29,13 +30,14 @@ import (
 // keySettings is which key a context gets, from agent.key, agent.key_type and
 // the context's own key and key_type.
 type keySettings struct {
-	storage string
-	typ     keytype.Type
+	storage  string
+	typ      keytype.Type
+	fallback bool // key_type_fallback
 }
 
 func keySettingsFor(cfg *config.Config, c *config.Context) (keySettings, error) {
 	typ, err := cfg.KeyTypeFor(c)
-	return keySettings{storage: cfg.KeyFor(c), typ: typ}, err
+	return keySettings{storage: cfg.KeyFor(c), typ: typ, fallback: cfg.KeyTypeFallbackFor(c)}, err
 }
 
 // Close deletes the agent's keys, removing TPM keys from the TPM. Call it
@@ -52,7 +54,10 @@ func (a *Agent) Close() {
 var randReader = rand.Reader
 
 const (
-	deniedFor    = 15 * time.Minute
+	deniedFor = 15 * time.Minute
+	// fallbackFor is how long a context uses the fallback key before it asks
+	// for a certificate for its own key again.
+	fallbackFor  = 15 * time.Minute
 	signTimeout  = 30 * time.Second
 	hostCAMaxAge = time.Hour
 	warnEvery    = time.Minute
@@ -101,10 +106,11 @@ type contextState struct {
 	settings   keySettings // for the next key
 	retired    bool        // replaced by a reload; gets no more keys
 	key        ssh.Signer
-	keyStorage string // config.KeyMemory or config.KeyTPM
-	keyType    string // the configured type, which a P-256 key in the TPM stands in for
-	keyWarning string // what is wrong with the key, or why there is none
-	tpm        tpmKey // the key, when it is in the TPM
+	keyStorage string       // config.KeyMemory or config.KeyTPM
+	keyType    string       // the configured type, which a P-256 key in the TPM stands in for
+	keyWarning string       // what is wrong with the key, or why there is none
+	tpm        tpmKey       // the key, when it is in the TPM
+	fallback   *keyFallback // set while the signing role refuses key
 	certs      map[string]*certEntry
 	denied     map[string]deniedEntry
 	hostCAs    []ssh.PublicKey
@@ -117,6 +123,7 @@ type contextState struct {
 	// pick up new group memberships.
 	groupsRefreshed time.Time
 	personal        *personalSet
+	personalWarned  []string // already in the log
 	personalRefresh singleflight.Group
 	personalLoginAt time.Time
 
@@ -184,12 +191,17 @@ func (cs *contextState) dropKeyLocked() {
 	if cs.tpm != nil {
 		_ = cs.tpm.Delete()
 	}
-	cs.key, cs.keyStorage, cs.keyType, cs.keyWarning, cs.tpm = nil, "", "", "", nil
+	cs.key, cs.keyStorage, cs.keyType, cs.keyWarning, cs.tpm, cs.fallback = nil, "", "", "", nil, nil
 }
 
 // configureKeyLocked sets which key the context gets. A key that no longer
 // fits is replaced, along with what the CA answered for it.
 func (cs *contextState) configureKeyLocked(want keySettings) {
+	if want.mayFallBack() != cs.settings.mayFallBack() {
+		cs.fallback = nil
+		cs.denied = map[string]deniedEntry{}
+		maps.DeleteFunc(cs.certs, func(_ string, e *certEntry) bool { return e.signer != cs.key })
+	}
 	cs.settings = want
 	if cs.key == nil {
 		cs.keyWarning = ""
@@ -198,6 +210,62 @@ func (cs *contextState) configureKeyLocked(want keySettings) {
 		cs.certs = map[string]*certEntry{}
 		cs.denied = map[string]deniedEntry{}
 	}
+}
+
+// keyFallback is the Ed25519 key a context uses while its signing role refuses
+// P-384. It is a transition aid to remove in 1.0.
+type keyFallback struct {
+	key     ssh.Signer
+	until   time.Time // when to ask for P-384 again
+	warning string
+}
+
+// mayFallBack reports whether an Ed25519 key in memory may stand in for a P-384
+// key the signing role refuses. A TPM cannot hold Ed25519, and tpm rules out
+// memory.
+func (s keySettings) mayFallBack() bool {
+	return s.fallback && s.typ.Name == keytype.ECDSAP384.Name && s.storage != config.KeyTPM
+}
+
+// fallBack returns the Ed25519 key to use now that the role has refused the
+// context's key, or nil when the refusal stands. P-256, which a TPM without
+// P-384 holds, is refused for good: the role may well allow P-384.
+func (cs *contextState) fallBack(key ssh.Signer, identity, role string, log *slog.Logger, now time.Time) (ssh.Signer, error) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.identity != identity || cs.key != key {
+		return nil, errKeyReplaced
+	}
+	if !cs.settings.mayFallBack() || key.PublicKey().Type() != keytype.ECDSAP384.SSH {
+		return nil, nil
+	}
+	if cs.fallback == nil {
+		k, err := keytype.Ed25519.Generate()
+		if err != nil {
+			return nil, err
+		}
+		where := "in memory"
+		if cs.keyStorage == config.KeyTPM {
+			where = "in memory instead of the TPM"
+		}
+		cs.fallback = &keyFallback{key: k, warning: fmt.Sprintf(
+			"context %q uses an %s key %s because its signing role %q refuses %s; add %s to the role's allowed_user_key_lengths, because certssh 1.0 removes this fallback",
+			cs.name, keytype.Ed25519.Name, where, role, keytype.ECDSAP384.Name, keytype.ECDSAP384.RoleEntry)}
+	}
+	cs.fallback.until = now.Add(fallbackFor)
+	log.Warn(cs.fallback.warning, "context", cs.name)
+	return cs.fallback.key, nil
+}
+
+// endFallback goes back to the context's own key.
+func (cs *contextState) endFallback(identity string) bool {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.identity != identity || cs.fallback == nil {
+		return false
+	}
+	cs.fallback = nil
+	return true
 }
 
 // tpmKey is a key in the TPM, which has to be deleted from it.
@@ -467,9 +535,7 @@ func (a *Agent) sign(cs *contextState, sess *backend.Session, key ssh.Signer, id
 	if persona == "" {
 		persona = config.PersonaHuman
 	}
-	a.signs.Add(1)
-	cert, err := cs.backend.Sign(ctx, sess, backend.SignRequest{
-		PublicKey:  key.PublicKey(),
+	signer, cert, err := a.requestCert(ctx, cs, sess, key, identity, backend.SignRequest{
 		Principals: principals,
 		Role:       cs.cfg.RoleFor(persona),
 		TTL:        ttl,
@@ -480,7 +546,7 @@ func (a *Agent) sign(cs *contextState, sess *backend.Session, key ssh.Signer, id
 			level := slog.LevelInfo
 			if errors.Is(err, backend.ErrKeyRefused) {
 				level = slog.LevelWarn
-				err = fmt.Errorf("%w; %s", err, keyRefusedHint(keytype.Of(key.PublicKey())))
+				err = fmt.Errorf("%w; %s", err, cs.keyRefusedHint(key))
 			}
 			cs.mu.Lock()
 			if cs.key == key {
@@ -491,12 +557,12 @@ func (a *Agent) sign(cs *contextState, sess *backend.Session, key ssh.Signer, id
 		}
 		return nil, err
 	}
-	if string(cert.Key.Marshal()) != string(key.PublicKey().Marshal()) {
+	if string(cert.Key.Marshal()) != string(signer.PublicKey().Marshal()) {
 		return nil, errors.New("CA returned a certificate for a different key")
 	}
-	e := &certEntry{context: cs.name, principals: principals, cert: cert, signer: key, signed: a.now()}
+	e := &certEntry{context: cs.name, principals: principals, cert: cert, signer: signer, signed: a.now()}
 	cs.mu.Lock()
-	if cs.identity != identity || cs.key != key {
+	if cs.identity != identity || cs.key != key || (signer != key && !cs.settings.mayFallBack()) {
 		cs.mu.Unlock()
 		return nil, errKeyReplaced
 	}
@@ -512,12 +578,68 @@ func (a *Agent) sign(cs *contextState, sess *backend.Session, key ssh.Signer, id
 // login or a configuration change replaced the key or the context.
 var errKeyReplaced = errors.New("the agent's key was replaced in the meantime; connect again")
 
+// requestCert asks the CA for a certificate for the context's key, and returns
+// the key it is for. When the signing role refuses the type of that key, and
+// only then, it asks once more with the fallback key if the settings allow one.
+// The role's answer is remembered for fallbackFor.
+func (a *Agent) requestCert(ctx context.Context, cs *contextState, sess *backend.Session, key ssh.Signer, identity string, req backend.SignRequest) (ssh.Signer, *ssh.Certificate, error) {
+	ask := func(k ssh.Signer) (ssh.Signer, *ssh.Certificate, error) {
+		a.signs.Add(1)
+		req.PublicKey = k.PublicKey()
+		cert, err := cs.backend.Sign(ctx, sess, req)
+		return k, cert, err
+	}
+	var other ssh.Signer
+	cs.mu.Lock()
+	if cs.key == key && cs.fallback != nil && a.now().Before(cs.fallback.until) {
+		other = cs.fallback.key
+	}
+	cs.mu.Unlock()
+	if other != nil {
+		k, cert, err := ask(other)
+		if !errors.Is(err, backend.ErrKeyRefused) {
+			return k, cert, err
+		}
+		// The role changed, so its earlier answer no longer holds.
+	}
+
+	_, cert, err := ask(key)
+	if err == nil && cs.endFallback(identity) {
+		a.log.Info("the signing role accepts the key again, the fallback key is no longer used", "context", cs.name, "key_type", keytype.Of(key.PublicKey()).Name)
+	}
+	if !errors.Is(err, backend.ErrKeyRefused) {
+		return key, cert, err
+	}
+	if other == nil {
+		k, ferr := cs.fallBack(key, identity, req.Role, a.log, a.now())
+		if ferr != nil {
+			return key, nil, ferr
+		}
+		if k == nil {
+			return key, nil, err
+		}
+		_, cert, ferr = ask(k)
+		if !errors.Is(ferr, backend.ErrKeyRefused) {
+			return k, cert, ferr
+		}
+	}
+	cs.endFallback(identity)
+	return key, nil, fmt.Errorf("%w; it refused %s too", err, keytype.Ed25519.Name)
+}
+
 // keyRefusedHint says how to get a certificate after the signing role refused
-// the key. The agent never tries another type by itself.
-func keyRefusedHint(t keytype.Type) string {
+// the key.
+func (cs *contextState) keyRefusedHint(key ssh.Signer) string {
+	cs.mu.Lock()
+	inTPM := cs.settings.storage == config.KeyTPM
+	cs.mu.Unlock()
+	t := keytype.Of(key.PublicKey())
 	other := "set agent.key_type (or key_type on the context) to a type it allows"
-	if t.Name == keytype.ECDSAP256.Name {
+	switch {
+	case t.Name == keytype.ECDSAP256.Name:
 		other = "set agent.key to memory, because this TPM does not support " + keytype.ECDSAP384.Name
+	case inTPM:
+		other = fmt.Sprintf("set agent.key to memory and agent.key_type to %s, which a TPM cannot hold", keytype.Ed25519.Name)
 	}
 	return fmt.Sprintf("allow %s keys on the role by adding %s to its allowed_user_key_lengths, or %s", t.Name, t.RoleEntry, other)
 }

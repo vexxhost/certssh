@@ -2,7 +2,8 @@
 """Disposable personal and delegated key integration test. From the repository root, run
 BAO_BIN=bao VAULT_BIN=vault python3 test/personal.py
 Requires Go, Python 3, OpenSSL, OpenSSH >=8.9 (including sshd) and the server binaries.
-Pass --backend openbao or --backend vault to test just one server.
+Pass --backend openbao or --backend vault to test just one server, and --v09 with
+a certssh 0.9 binary to check that it can share an index with this version.
 """
 
 import argparse
@@ -165,7 +166,7 @@ def exercise_leases(api, root, addr, work, stack, oid, certssh, env, ssh):
     print('PASS: short OIDC lease expired without automatic renewal; fresh SSH denied', flush=True)
 
 
-def exercise(backend, binary, certssh, work, stack):
+def exercise(backend, binary, certssh, work, stack, v09=None):
     print(f'== {backend}', flush=True)
     env = dict(PATH=os.environ['PATH'], HOME=str(work), CERTSSH_SYSTEM_CONFIG='',
                SSH_AUTH_SOCK=str(work / '.certssh/agent.sock'))
@@ -303,7 +304,7 @@ contexts:
     login(alice)
     print('PASS: import, generation and policy isolation', flush=True)
 
-    def offered():
+    def offered(env=env):
         result = subprocess.run(['ssh-add', '-L'], env=env, capture_output=True, text=True)
         if result.returncode == 1 and 'no identities' in result.stdout:
             return []
@@ -342,7 +343,7 @@ LogLevel ERROR
     start(shutil.which('sshd') or '/usr/sbin/sshd', '-D', '-e', '-f', sshd_config)
     ready((work / 'sshd.pid').exists)
 
-    def ssh(success=True):
+    def ssh(success=True, env=env):
         result = subprocess.run(['ssh', '-F', '/dev/null', '-p', str(ssh_port),
                                  '-o', 'BatchMode=yes', '-o', 'IdentityFile=none',
                                  '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={known}',
@@ -377,6 +378,65 @@ LogLevel ERROR
         authorized.write_text(pub + '\n')
         ssh()
     print('PASS: fresh agent, SSH, remove/add and owner switch', flush=True)
+
+    # Moving to P-384 one server at a time: every key is offered, and a server
+    # that knows only one of them accepts the login.
+    keys('generate', 'old', '-type', 'ed25519')
+    keys('generate', 'new')
+    mixed = [keys('public', name).strip() for name in ['old', 'new']]
+    assert [pub.split()[0] for pub in mixed] == ['ssh-ed25519', 'ecdsa-sha2-nistp384']
+    assert offered() == [rsa, *imported, *mixed]
+    for pub in mixed:
+        authorized.write_text(pub + '\n')
+        ssh()
+
+    # A type this version does not know hides only itself.
+    entries = api(bob, 'GET', index + b)['data']['data']['keys']
+    assert entries == ['work', 'personal', 'v2--p384', 'old', 'v2--new'], entries
+    api(root, 'PUT', f'ssh-keys/keys/{b}-p256', {'type': 'ecdsa-p256'})
+    api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': ['p256', *entries]}})
+    result = subprocess.run([certssh, 'keys', 'list'], env=env, capture_output=True, text=True, check=True)
+    assert 'ecdsa-p256' in result.stderr and len(result.stdout.splitlines()) == 5, result
+    assert offered() == [rsa, *imported, *mixed]
+    api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': entries}})
+    keys('list')
+    print('PASS: mixed key types, one key per server, unknown type skipped', flush=True)
+
+    if v09:
+        old_env = dict(env, SSH_AUTH_SOCK=str(work / 'v09.sock'))
+
+        def old(*args):
+            return subprocess.run([v09, 'keys', *args], env=old_env, capture_output=True, text=True)
+
+        def names(result):
+            assert result.returncode == 0, result.stderr
+            return [line.split()[0] for line in result.stdout.splitlines()]
+
+        start(v09, 'agent', '-upstream', 'none', '-socket', old_env['SSH_AUTH_SOCK'])
+        ready(Path(old_env['SSH_AUTH_SOCK']).is_socket)
+        # 0.9 offers the keys it can read, logs in with them, and ignores P-384.
+        assert names(old('list')) == ['work', 'personal', 'old']
+        assert offered(old_env) == [rsa, imported[0], mixed[0]]
+        for pub in [rsa, imported[0], mixed[0]]:
+            authorized.write_text(pub + '\n')
+            ssh(env=old_env)
+        authorized.write_text(mixed[1] + '\n')
+        ssh(False, env=old_env)
+        ssh()
+        # Its edits keep the entries it does not understand.
+        assert old('generate', 'from-v09', '-type', 'ed25519').returncode == 0
+        assert old('remove', 'old').returncode == 0
+        assert old('add', 'old').returncode == 0
+        assert names(old('list')) == ['work', 'personal', 'from-v09', 'old']
+        assert [line.split()[0] for line in keys('list').splitlines()] == ['work', 'personal', 'p384', 'new', 'from-v09', 'old']
+        assert old('generate', 'new', '-type', 'ed25519').returncode  # the name is taken
+        # Without the prefix, one P-384 key hides all the others from 0.9.
+        entries = api(bob, 'GET', index + b)['data']['data']['keys']
+        api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': [e.removeprefix('v2--') for e in entries]}})
+        result = old('list')
+        assert result.returncode and 'unsupported Transit key type' in result.stderr, result
+        api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': entries}})
+        print('PASS: certssh 0.9 shares the index, offers its keys and ignores P-384', flush=True)
 
     issue = setup_claims(api, root, work)
     oid, other = str(uuid.uuid4()), str(uuid.uuid4())
@@ -465,6 +525,7 @@ if __name__ == '__main__':
     servers = {'openbao': os.getenv('BAO_BIN', 'bao'), 'vault': os.getenv('VAULT_BIN', 'vault')}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=servers)
+    parser.add_argument('--v09', metavar='CERTSSH')
     args = parser.parse_args()
     if not __debug__:
         parser.error('Run this test without Python optimization so assertions are enabled')
@@ -473,4 +534,4 @@ if __name__ == '__main__':
         subprocess.run(['go', 'build', '-o', certssh, './cmd/certssh'], cwd=ROOT, check=True)
         for backend in [args.backend] if args.backend else servers:
             with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
-                exercise(backend, servers[backend], certssh, Path(temp), stack)
+                exercise(backend, servers[backend], certssh, Path(temp), stack, args.v09)

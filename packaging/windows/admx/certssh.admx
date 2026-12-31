@@ -93,6 +93,14 @@
         </enum>
       </elements>
     </policy>
+    <policy name="KeyTypeFallback" class="Machine"
+            displayName="$(string.KeyTypeFallback)" explainText="$(string.KeyTypeFallback_Help)"
+            key="Software\Policies\VEXXHOST\certssh" valueName="KeyTypeFallback">
+      <parentCategory ref="certssh" />
+      <supportedOn ref="SUPPORTED_Windows11_23H2" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
     <policy name="UnknownHost" class="Machine"
             displayName="$(string.UnknownHost)" explainText="$(string.UnknownHost_Help)"
             presentation="$(presentation.UnknownHost)" key="Software\Policies\VEXXHOST\certssh">

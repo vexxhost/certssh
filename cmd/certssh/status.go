@@ -120,6 +120,9 @@ func cmdStatus(g *globals, args []string) error {
 			for _, key := range c.PersonalKeys {
 				fmt.Fprintf(w, "\t%s\n", key)
 			}
+			for _, warning := range c.PersonalWarnings {
+				fmt.Fprintf(w, "WARNING\t%s\n", warning)
+			}
 		}
 		fmt.Fprintf(w, "Profiles\t%d\n", c.Profiles)
 		if len(c.Certificates) > 0 {

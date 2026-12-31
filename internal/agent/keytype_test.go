@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
@@ -49,6 +50,7 @@ func captureLog(e *env) *syncBuffer {
 type roleCA struct {
 	backend.Backend
 	allowed []string
+	fail    error         // when set, the answer to every request
 	entered chan struct{} // when set, Sign reports here
 	release chan struct{} // and waits for this
 	mu      sync.Mutex
@@ -64,6 +66,9 @@ func (r *roleCA) Sign(ctx context.Context, s *backend.Session, req backend.SignR
 		close(r.entered)
 		<-r.release
 	}
+	if r.fail != nil {
+		return nil, r.fail
+	}
 	if !slices.Contains(r.allowed, req.PublicKey.Type()) {
 		return nil, fmt.Errorf("%w: %w", backend.ErrKeyRefused, backend.ErrDenied)
 	}
@@ -76,6 +81,17 @@ func (r *roleCA) requests() []string {
 	return slices.Clone(r.asked)
 }
 
+// expect checks the types the CA was asked to sign since the last call.
+func (r *roleCA) expect(t *testing.T, want ...string) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !slices.Equal(r.asked, want) {
+		t.Fatalf("the CA was asked to sign %v, want %v", r.asked, want)
+	}
+	r.asked = nil
+}
+
 func useRole(e *env, r *roleCA) {
 	cs := e.agent.contexts["test"]
 	r.Backend, cs.backend = cs.backend, r
@@ -84,11 +100,16 @@ func useRole(e *env, r *roleCA) {
 // setKeyTypes edits the configuration file and reloads the agent.
 func (e *env) setKeyTypes(global, context string) {
 	e.t.Helper()
+	e.configure(func(cfg *config.Config) { cfg.Agent.KeyType, cfg.Contexts["test"].KeyType = global, context })
+}
+
+func (e *env) configure(edit func(*config.Config)) {
+	e.t.Helper()
 	cfg, err := config.Load(e.cfgPath)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	cfg.Agent.KeyType, cfg.Contexts["test"].KeyType = global, context
+	edit(cfg)
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
 		e.t.Fatal(err)
@@ -123,8 +144,222 @@ func TestKeyTypePerContext(t *testing.T) {
 	}
 }
 
-func TestRefusedKeyTypeIsNotRetriedWithAnother(t *testing.T) {
+const (
+	p384  = ssh.KeyAlgoECDSA384
+	edKey = ssh.KeyAlgoED25519
+)
+
+// sign gets a new certificate, as if any earlier one had expired.
+func (e *env) sign(principal string) (*certEntry, error) {
+	cs := e.agent.contexts["test"]
+	cs.mu.Lock()
+	clear(cs.certs)
+	cs.mu.Unlock()
+	return e.agent.ensure(cs, []string{principal}, "host")
+}
+
+func (e *env) mustSign(principal, keyType string) {
+	e.t.Helper()
+	c, err := e.sign(principal)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if c.cert.Key.Type() != keyType || c.signer.PublicKey().Type() != keyType {
+		e.t.Fatalf("certificate for a %s key, want %s", c.cert.Key.Type(), keyType)
+	}
+}
+
+func TestFallbackWhileTheRoleRefusesP384(t *testing.T) {
 	e := newEnv(t, nil)
+	logs := captureLog(e)
+	now := time.Now()
+	e.agent.now = func() time.Time { return now }
+	ca := &roleCA{allowed: []string{edKey}}
+	useRole(e, ca)
+
+	e.mustSign("env:infra", edKey)
+	ca.expect(t, p384, edKey)
+	st := contextStatus(e)
+	const warning = `context "test" uses an ed25519 key in memory because its signing role "human" refuses ecdsa-p384; ` +
+		`add "ec": 384 to the role's allowed_user_key_lengths, because certssh 1.0 removes this fallback`
+	if st.KeyWarning != warning || st.KeyType != "ed25519" || st.KeyStorage != config.KeyMemory || len(st.Denied) != 0 {
+		t.Fatalf("status %+v", st)
+	}
+	if got := logs.String(); !strings.Contains(got, "level=WARN") || strings.Count(got, "certssh 1.0 removes this fallback") != 1 {
+		t.Fatalf("log:\n%s", got)
+	}
+
+	// The answer is remembered, for every principal.
+	now = now.Add(fallbackFor - time.Second)
+	e.mustSign("env:infra", edKey)
+	e.mustSign("env:public", edKey)
+	ca.expect(t, edKey, edKey)
+	// Then P-384 is asked for again, once.
+	now = now.Add(time.Second)
+	e.mustSign("env:infra", edKey)
+	e.mustSign("env:public", edKey)
+	ca.expect(t, p384, edKey, edKey)
+
+	// Nothing but time passes between the role allowing P-384 and its use.
+	ca.allowed = []string{p384, edKey}
+	now = now.Add(fallbackFor)
+	e.mustSign("env:infra", p384)
+	e.mustSign("env:public", p384)
+	ca.expect(t, p384, p384)
+	if st := contextStatus(e); st.KeyWarning != "" || st.KeyType != "ecdsa-p384" {
+		t.Fatalf("status %+v", st)
+	}
+
+	// A role that swaps one type for the other needs no waiting.
+	ca.allowed = []string{edKey}
+	e.mustSign("env:infra", edKey)
+	ca.allowed = []string{p384}
+	e.mustSign("env:infra", p384)
+	ca.expect(t, p384, edKey, edKey, p384)
+
+	// A role that takes neither gets one request of each.
+	ca.allowed = nil
+	_, err := e.sign("env:infra")
+	if !errors.Is(err, backend.ErrKeyRefused) || !strings.Contains(err.Error(), "refused ed25519 too") || !strings.Contains(err.Error(), `"ec": 384`) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := e.sign("env:infra"); err == nil {
+		t.Fatal("got a certificate")
+	}
+	ca.expect(t, p384, edKey)
+	if st := contextStatus(e); st.KeyWarning != "" || len(st.Denied) != 1 {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+func TestNewLoginAsksForP384Again(t *testing.T) {
+	e := newEnv(t, nil)
+	ca := &roleCA{allowed: []string{edKey}}
+	useRole(e, ca)
+	e.mustSign("env:infra", edKey)
+	e.login(config.PersonaHuman)
+	e.mustSign("env:infra", edKey)
+	ca.expect(t, p384, edKey, p384, edKey)
+}
+
+func TestConcurrentConnectionsShareTheFallbackKey(t *testing.T) {
+	e := newEnv(t, nil)
+	ca := &roleCA{allowed: []string{edKey}}
+	useRole(e, ca)
+	cs := e.agent.contexts["test"]
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() {
+			if _, err := e.agent.ensure(cs, []string{[]string{"env:infra", "env:public"}[i%2]}, "host"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	certs := cs.cached(e.agent.now())
+	if len(certs) != 2 || certs[0].signer != certs[1].signer || len(ca.requests()) > 4 {
+		t.Fatalf("certificates %v after requests %v", certs, ca.requests())
+	}
+}
+
+func TestOnlyARefusedKeyTypeFallsBack(t *testing.T) {
+	for _, fail := range []error{
+		fmt.Errorf("%w by policy", backend.ErrDenied),
+		fmt.Errorf("%w: env:infra is not a valid value for valid_principals", backend.ErrDenied),
+		backend.ErrSessionExpired, context.DeadlineExceeded, errors.New("connection refused"),
+	} {
+		e := newEnv(t, nil)
+		ca := &roleCA{fail: fail}
+		useRole(e, ca)
+		if _, err := e.sign("env:infra"); !errors.Is(err, fail) {
+			t.Fatalf("got %v, want %v", err, fail)
+		}
+		ca.expect(t, p384)
+		if st := contextStatus(e); st.KeyWarning != "" || st.KeyType != "ecdsa-p384" {
+			t.Fatalf("%v: status %+v", fail, st)
+		}
+
+		// Nor does it end a fallback, or keep it from ending.
+		ca.fail, ca.allowed = nil, []string{edKey}
+		now := time.Now().Add(deniedFor)
+		e.agent.now = func() time.Time { return now }
+		e.mustSign("env:infra", edKey)
+		ca.fail = fail
+		if _, err := e.sign("env:public"); !errors.Is(err, fail) {
+			t.Fatalf("got %v, want %v", err, fail)
+		}
+		ca.expect(t, p384, edKey, edKey)
+		if st := contextStatus(e); st.KeyType != "ed25519" {
+			t.Fatalf("%v: status %+v", fail, st)
+		}
+	}
+}
+
+func TestFallbackSetting(t *testing.T) {
+	on, off := new(bool), new(bool)
+	*on = true
+	e := newEnv(t, nil)
+	ca := &roleCA{allowed: []string{edKey}}
+	useRole(e, ca)
+	inner := ca.Backend
+	for _, tc := range []struct {
+		global, context     string
+		globalSet, override *bool
+		want                bool
+	}{
+		{"", "", nil, nil, true},
+		{"ecdsa-p384", "", nil, nil, false},
+		{"", "ecdsa-p384", nil, nil, false},
+		{"ed25519", "ecdsa-p384", nil, nil, false},
+		{"", "", off, nil, false},
+		{"", "", off, on, true},
+		{"", "", nil, off, false},
+		{"", "", on, off, false},
+		{"ecdsa-p384", "", on, nil, true},
+		{"", "ecdsa-p384", nil, on, true},
+	} {
+		e.configure(func(cfg *config.Config) {
+			c := cfg.Contexts["test"]
+			cfg.Agent.KeyType, cfg.Agent.KeyTypeFallback = tc.global, tc.globalSet
+			c.KeyType, c.KeyTypeFallback = tc.context, tc.override
+		})
+		ca = &roleCA{Backend: inner, allowed: []string{edKey}}
+		cs := e.agent.contexts["test"]
+		cs.mu.Lock()
+		cs.backend, cs.denied = ca, map[string]deniedEntry{}
+		cs.mu.Unlock()
+		_, err := e.sign("env:infra")
+		if (err == nil) != tc.want {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		if tc.want {
+			ca.expect(t, p384, edKey)
+			e.login(config.PersonaHuman)
+		} else {
+			ca.expect(t, p384)
+		}
+	}
+}
+
+// Turning the fallback off takes effect at once, also for certificates held.
+func TestTurningTheFallbackOff(t *testing.T) {
+	e := newEnv(t, nil)
+	ca := &roleCA{allowed: []string{edKey}}
+	useRole(e, ca)
+	e.mustSign("env:infra", edKey)
+	e.setKeyTypes("ecdsa-p384", "")
+	if st := contextStatus(e); len(st.Certificates) != 0 || st.KeyWarning != "" || st.KeyType != "ecdsa-p384" {
+		t.Fatalf("status %+v", st)
+	}
+	if _, err := e.sign("env:infra"); !errors.Is(err, backend.ErrKeyRefused) {
+		t.Fatalf("got %v", err)
+	}
+	e.setKeyTypes("", "")
+	e.mustSign("env:infra", edKey) // the refusal in between is forgotten
+}
+
+func TestExplicitKeyTypeIsNotRetriedWithAnother(t *testing.T) {
+	e := newEnv(t, func(cfg *config.Config) { cfg.Agent.KeyType = "ecdsa-p384" })
 	logs := captureLog(e)
 	ca := &roleCA{allowed: []string{ssh.KeyAlgoED25519}}
 	useRole(e, ca)

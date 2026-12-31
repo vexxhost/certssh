@@ -45,16 +45,22 @@ certssh keys generate work
 The default is ECDSA P-384 (`ecdsa-p384`). For another type, add `-type ed25519`,
 `rsa-2048`, `rsa-3072` or `rsa-4096`. Existing keys of every type keep working.
 Pick an unused name of 1–64 lowercase letters or digits, with `-` and `_`
-allowed inside the name.
+allowed inside the name; for a P-384 key, at most 60. Names cannot start with
+`v2--`, which certssh uses in the [index](#backend-setup).
 
 Policies installed for certssh v0.9 or earlier refuse P-384. Update them from the
 [current examples](key-ownership.md#install-the-acls), which add `ecdsa-p384` to
 `type` and `sha2-384` to `hash_algorithm`, including in the delegated policy.
 
-certssh v0.9 and earlier cannot read P-384 keys, and one in your index makes
-those agents offer **none** of your personal keys. Before generating or importing
-the first one, upgrade certssh and restart the agent on every machine you use,
-including those with delegated keys. Until then, use `-type ed25519`.
+You can move to P-384 one server at a time. The agent offers all your keys, so a
+server that knows only your Ed25519 or RSA key still accepts it. Add the P-384
+public key next to the old one, and remove the old one when every server has both.
+
+certssh v0.9 cannot use P-384 keys. On machines that still run it, the agent keeps
+offering your Ed25519 and RSA keys and leaves the P-384 ones out. Upgrade certssh
+and restart the agent there to use them. A key of a type that is newer than your
+certssh is skipped in the same way, with a warning in `certssh status` and
+`certssh keys list`.
 
 If you already have a key, skip generation and import it once on a trusted
 machine. For 1Password, use your item's private key
@@ -125,7 +131,11 @@ With its example paths:
 
 - `certssh-index-v2/data/certssh/users/<uuid>` holds one private KV v2 index,
   e.g. `{"version":1,"keys":["work","personal"]}`. It stores up to 64 names,
-  never private key material. No `LIST` access is needed.
+  never private key material. No `LIST` access is needed. A P-384 key named
+  `new` is listed as `v2--new`, because v0.9 offers no keys at all when it finds
+  one it cannot read, and skips a name that has no Transit key. Its Transit key is
+  still `<uuid>-new`. Write the prefix too if you edit an index by hand. If your
+  policy lists exact key paths, v0.9 also needs `read` on `<uuid>-v2--new`.
 - `ssh-keys-v2/keys/<uuid>-<name>` holds the owner's Transit key. certssh
   rejects derived keys, exportable keys and keys that allow plaintext
   backups. There is no private key download in certssh.

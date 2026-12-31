@@ -317,8 +317,9 @@ func (b *Backend) Sign(ctx context.Context, s *backend.Session, req backend.Sign
 	path := b.ctx.UserCA() + "/sign/" + req.Role
 	secret, err := c.Logical().WriteWithContext(ctx, path, data)
 	if err != nil {
+		refused := keyTypeRefused(err)
 		err = b.classify(ctx, s, err)
-		if errors.Is(err, backend.ErrDenied) && keyRefused.MatchString(err.Error()) {
+		if refused {
 			err = fmt.Errorf("%w (%s): %w", backend.ErrKeyRefused, path, err)
 		}
 		return nil, err
@@ -338,10 +339,18 @@ func (b *Backend) Sign(ctx context.Context, s *backend.Session, req backend.Sign
 	return cert, nil
 }
 
-// keyRefused matches how OpenBao and Vault refuse a public key because of its
-// type or size (allowed_user_key_lengths on the role), or because they do not
-// know the type at all.
-var keyRefused = regexp.MustCompile(`public_key failed to meet the key requirements|failed to parse public_key as SSH key`)
+// keyRefused matches the whole answer to a public key whose type or size is not
+// in the role's allowed_user_key_lengths: every wording of OpenBao since 2.0 and
+// of Vault since 1.1, the first to enforce it.
+var keyRefused = regexp.MustCompile(`^public_key failed to meet the key requirements: ` +
+	`((public )?key type of \S+ is not allowed|key of type \S+ is not allowed|key is of an invalid size: \d+)$`)
+
+// keyTypeRefused reports whether the role refused the type or size of the key.
+// The agent may answer with another type, so nothing else may match.
+func keyTypeRefused(err error) bool {
+	var re *api.ResponseError
+	return errors.As(err, &re) && re.StatusCode == http.StatusBadRequest && keyRefused.MatchString(cleanErrors(re.Errors))
+}
 
 // classify maps API errors onto the backend's error kinds. OpenBao answers
 // 403 both for a dead token and for a policy refusal, so a 403 is followed by

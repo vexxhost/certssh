@@ -8,7 +8,7 @@ import (
 func TestPolicyConfig(t *testing.T) {
 	c, err := policyConfig(map[string]any{
 		policyAddress: "https://openbao.example.com", policyMount: "entra",
-		policyLoginOnDemand: uint64(0), policyKeyStorage: "tpm-preferred", policyKeyType: "ed25519",
+		policyLoginOnDemand: uint64(0), policyKeyStorage: "tpm-preferred", policyKeyType: "ed25519", policyKeyFallback: uint64(0),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -21,11 +21,12 @@ func TestPolicyConfig(t *testing.T) {
 		t.Fatalf("login %+v", l)
 	}
 	// A disabled policy enforces off, which a plain false could not.
-	if c.Agent.LoginOnDemand == nil || *c.Agent.LoginOnDemand || c.Agent.Key != "tpm-preferred" || c.Agent.KeyType != "ed25519" {
+	if c.Agent.LoginOnDemand == nil || *c.Agent.LoginOnDemand || c.Agent.Key != "tpm-preferred" || c.Agent.KeyType != "ed25519" ||
+		c.Agent.KeyTypeFallback == nil || *c.Agent.KeyTypeFallback {
 		t.Fatalf("agent %+v", c.Agent)
 	}
-	if fields := setFields(c.Agent); len(fields) != 3 {
-		t.Fatalf("enforced agent fields %v, want login_on_demand, key and key_type", fields)
+	if fields := setFields(c.Agent); len(fields) != 4 {
+		t.Fatalf("enforced agent fields %v, want login_on_demand, key, key_type and key_type_fallback", fields)
 	}
 }
 

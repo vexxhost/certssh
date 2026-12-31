@@ -33,7 +33,9 @@ type PersonalKey struct {
 
 // PersonalSigner is the part of a personal key store the SSH agent uses.
 type PersonalSigner interface {
-	PersonalKeys(context.Context, *Session) ([]PersonalKey, error)
+	// PersonalKeys returns the enrolled keys, and a warning for each one this
+	// version cannot use.
+	PersonalKeys(context.Context, *Session) (keys []PersonalKey, warnings []string, err error)
 	SignPersonal(context.Context, *Session, PersonalKey, []byte, agent.SignatureFlags) (*ssh.Signature, error)
 }
 

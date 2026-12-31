@@ -154,8 +154,8 @@ type testKeys struct {
 	removed string
 }
 
-func (b *testKeys) PersonalKeys(context.Context, *backend.Session) ([]backend.PersonalKey, error) {
-	return []backend.PersonalKey{b.key}, nil
+func (b *testKeys) PersonalKeys(context.Context, *backend.Session) ([]backend.PersonalKey, []string, error) {
+	return []backend.PersonalKey{b.key}, nil, nil
 }
 
 func (b *testKeys) RemovePersonal(_ context.Context, _ *backend.Session, name string) error {

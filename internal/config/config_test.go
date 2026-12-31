@@ -87,6 +87,27 @@ func TestKeyType(t *testing.T) {
 	}
 }
 
+func TestKeyTypeFallback(t *testing.T) {
+	c, _ := layered(t, "agent: {key_type_fallback: false}", `
+agent: {key_type_fallback: true}
+contexts:
+  plain: {address: https://bao.example.com}
+  own: {address: https://bao.example.com, key_type_fallback: true}
+`)
+	if c.KeyTypeFallbackFor(c.Contexts["plain"]) || c.KeyTypeFallbackFor(nil) {
+		t.Error("the system file's false was not enforced")
+	}
+	if !c.KeyTypeFallbackFor(c.Contexts["own"]) {
+		t.Error("the context's own setting must win")
+	}
+	if !(&Config{}).KeyTypeFallbackFor(&Context{}) {
+		t.Error("the fallback must be on by default")
+	}
+	if (&Config{Agent: Agent{KeyType: "ecdsa-p384"}}).KeyTypeFallbackFor(&Context{}) {
+		t.Error("an explicit key_type must be strict")
+	}
+}
+
 func TestPersonalKeys(t *testing.T) {
 	c, file := layered(t, "", `
 contexts:

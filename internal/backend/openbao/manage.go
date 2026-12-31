@@ -55,13 +55,19 @@ func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, 
 	if err != nil {
 		return zero, err
 	}
+	if strings.HasPrefix(name, newerPrefix) {
+		return zero, fmt.Errorf("key names cannot start with %q", newerPrefix)
+	}
+	if keyType == "ecdsa-p384" && len(name) > maxNewName {
+		return zero, errNameTooLong
+	}
 	// Check both stores: removed keys still exist in Transit, and a stale
 	// index entry would expose the new key before verification.
 	names, _, err := b.readIndex(ctx, s, owner)
 	if err != nil {
 		return zero, err
 	}
-	if slices.Contains(names, name) {
+	if slices.ContainsFunc(names, isEntryFor(name)) {
 		return zero, fmt.Errorf("key %q is already enrolled", name)
 	}
 	if len(names) >= maxPersonalKeys {
@@ -123,7 +129,7 @@ func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, 
 		if expected != nil && ssh.FingerprintSHA256(key.PublicKey) != ssh.FingerprintSHA256(expected) {
 			return zero, fmt.Errorf("imported key %q has a different fingerprint; refusing to enroll it", name)
 		}
-		err = b.changeIndex(ctx, s, owner, name, true)
+		err = b.changeIndex(ctx, s, owner, name, indexEntry(key))
 	}
 	if err != nil {
 		return zero, fmt.Errorf("created Transit key %q but could not enroll it: %w; verify the key and run certssh keys add %s", name, err, name)
@@ -166,7 +172,11 @@ func (b *Backend) AddPersonal(ctx context.Context, s *backend.Session, name stri
 	if key.PublicKey == nil {
 		return backend.PersonalKey{}, fmt.Errorf("no Transit key named %q", name)
 	}
-	if err := b.changeIndex(ctx, s, owner, name, true); err != nil {
+	entry := indexEntry(key)
+	if !backend.ValidKeyName(entry) {
+		return backend.PersonalKey{}, errNameTooLong
+	}
+	if err := b.changeIndex(ctx, s, owner, name, entry); err != nil {
 		return backend.PersonalKey{}, err
 	}
 	return key, nil
@@ -178,11 +188,30 @@ func (b *Backend) RemovePersonal(ctx context.Context, s *backend.Session, name s
 	if err != nil {
 		return err
 	}
-	return b.changeIndex(ctx, s, owner, name, false)
+	return b.changeIndex(ctx, s, owner, name, "")
 }
 
-// Only retry a conflicting KV write. Never repeat a Transit operation.
-func (b *Backend) changeIndex(ctx context.Context, s *backend.Session, owner, name string, add bool) error {
+// maxNewName leaves room for newerPrefix in the 64 characters of an entry.
+const maxNewName = 64 - len(newerPrefix)
+
+var errNameTooLong = fmt.Errorf("the name of an ecdsa-p384 key must be at most %d characters", maxNewName)
+
+// indexEntry is how the index lists a key.
+func indexEntry(k backend.PersonalKey) string {
+	if readableByV09(k.PublicKey) {
+		return k.Name
+	}
+	return newerPrefix + k.Name
+}
+
+// isEntryFor matches both ways the index can list a key.
+func isEntryFor(name string) func(string) bool {
+	return func(entry string) bool { return entry == name || entry == newerPrefix+name }
+}
+
+// changeIndex lists the key as entry, or removes it when entry is empty. Only
+// retry a conflicting KV write. Never repeat a Transit operation.
+func (b *Backend) changeIndex(ctx context.Context, s *backend.Session, owner, name, entry string) error {
 	c, err := b.with(s.Token)
 	if err != nil {
 		return err
@@ -192,20 +221,22 @@ func (b *Backend) changeIndex(ctx context.Context, s *backend.Session, owner, na
 		if err != nil {
 			return err
 		}
-		i := slices.Index(names, name)
-		if add {
-			if i >= 0 {
-				return nil
-			}
+		before := slices.Clone(names)
+		i := slices.IndexFunc(names, isEntryFor(name))
+		names = slices.DeleteFunc(names, isEntryFor(name))
+		switch {
+		case entry == "" && i < 0:
+			return fmt.Errorf("key %q is not enrolled", name)
+		case entry != "" && i < 0:
 			if len(names) >= maxPersonalKeys {
 				return errors.New("personal key index is full")
 			}
-			names = append(names, name)
-		} else {
-			if i < 0 {
-				return fmt.Errorf("key %q is not enrolled", name)
-			}
-			names = slices.Delete(names, i, i+1)
+			names = append(names, entry)
+		case entry != "":
+			names = slices.Insert(names, i, entry)
+		}
+		if slices.Equal(names, before) {
+			return nil
 		}
 		_, err = c.Logical().WriteWithContext(ctx, b.indexPath(s, owner), map[string]any{
 			"options": map[string]int{"cas": version},
