@@ -48,6 +48,7 @@ certssh() { "$WORK/certssh" "$@"; }
 # certssh keeps everything under HOME; give it a throwaway one (after the
 # build, so Go's module cache stays where it was).
 export HOME="$WORK/home"
+unset XDG_CONFIG_HOME # it would move the configuration out of HOME
 mkdir -p "$HOME"
 SOCK="$HOME/.certssh/agent.sock"
 

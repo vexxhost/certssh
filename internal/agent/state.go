@@ -99,6 +99,7 @@ type contextState struct {
 	sessionMod time.Time
 	identity   string
 	settings   keySettings // for the next key
+	retired    bool        // replaced by a reload; gets no more keys
 	key        ssh.Signer
 	keyStorage string // config.KeyMemory or config.KeyTPM
 	keyType    string // the configured type, which a P-256 key in the TPM stands in for
@@ -244,6 +245,9 @@ func keyFits(have, want string) bool {
 func (cs *contextState) keyLocked(log *slog.Logger) (ssh.Signer, error) {
 	if cs.key != nil {
 		return cs.key, nil
+	}
+	if cs.retired {
+		return nil, errKeyReplaced
 	}
 	storage, typ := cs.settings.storage, cs.settings.typ
 	cs.keyWarning = ""
@@ -504,9 +508,9 @@ func (a *Agent) sign(cs *contextState, sess *backend.Session, key ssh.Signer, id
 	return e, nil
 }
 
-// errKeyReplaced is for a request that was in flight when a login or a
-// configuration change replaced the key it was for.
-var errKeyReplaced = errors.New("the agent replaced its key while the CA was signing; connect again")
+// errKeyReplaced is for a connection that was waiting for a certificate when a
+// login or a configuration change replaced the key or the context.
+var errKeyReplaced = errors.New("the agent's key was replaced in the meantime; connect again")
 
 // keyRefusedHint says how to get a certificate after the signing role refused
 // the key. The agent never tries another type by itself.

@@ -51,6 +51,11 @@ Policies installed for certssh v0.9 or earlier refuse P-384. Update them from th
 [current examples](key-ownership.md#install-the-acls), which add `ecdsa-p384` to
 `type` and `sha2-384` to `hash_algorithm`, including in the delegated policy.
 
+certssh v0.9 and earlier cannot read P-384 keys, and one in your index makes
+those agents offer **none** of your personal keys. Before generating or importing
+the first one, upgrade certssh and restart the agent on every machine you use,
+including those with delegated keys. Until then, use `-type ed25519`.
+
 If you already have a key, skip generation and import it once on a trusted
 machine. For 1Password, use your item's private key
 [secret reference](https://www.1password.dev/cli/secret-reference-syntax#ssh-format-parameter)

@@ -85,6 +85,10 @@ func New(curve elliptic.Curve) (*Key, error) {
 		return nil, fmt.Errorf("%s: %w", curve.Params().Name, ErrUnsupported)
 	}
 	k, err := create(alg)
+	if err == nil && k.pub.Curve != curve {
+		_ = k.Delete()
+		err = fmt.Errorf("the TPM made a %s key instead of %s", k.pub.Curve.Params().Name, curve.Params().Name)
+	}
 	if err == nil && curve == elliptic.P384() {
 		// A TPM may have the curve but not SHA-384, which SSH signs with.
 		if err = k.try(); err != nil {

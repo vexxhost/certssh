@@ -3,9 +3,11 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -181,5 +183,56 @@ func TestKeyTypeChangeWhileSigning(t *testing.T) {
 		if st := contextStatus(e); len(st.Certificates) != 1 || len(st.Denied) != 0 {
 			t.Fatalf("the old answer was kept: %+v", st)
 		}
+	}
+}
+
+// A connection that waited for a login can come back to a context a reload has
+// replaced since. It must not create a key there with the old settings.
+func TestReplacedContextGetsNoKey(t *testing.T) {
+	e := newEnv(t, nil)
+	old := e.agent.contexts["test"]
+	ca := &roleCA{allowed: []string{ssh.KeyAlgoECDSA384}}
+	useRole(e, ca)
+	e.setKeyTypes("", "ed25519")
+	if e.agent.contexts["test"] == old {
+		t.Fatal("the context was not replaced")
+	}
+	if _, err := e.agent.ensure(old, []string{"env:infra"}, "infra-1"); !errors.Is(err, errKeyReplaced) {
+		t.Fatalf("got %v", err)
+	}
+	if old.key != nil || len(ca.requests()) != 0 {
+		t.Fatal("the replaced context created a key")
+	}
+}
+
+func TestFailedReloadChangesNothing(t *testing.T) {
+	e := newEnv(t, nil)
+	cs := e.agent.contexts["test"]
+	before, err := e.agent.ensure(cs, []string{"env:infra"}, "infra-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(e.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Agent.KeyType = "ed25519"
+	cfg.Contexts["zz"] = &config.Context{Address: "https://bao.example.com",
+		Profiles: config.Profiles{Source: "file", Path: filepath.Join(e.dir, "missing.yaml")}}
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.cfgPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 20 { // contexts load in random order
+		if err := e.agent.Reload(); err == nil {
+			t.Fatal("reloaded with a missing profile file")
+		}
+	}
+	after, err := e.agent.ensure(cs, []string{"env:infra"}, "infra-1")
+	if err != nil || after != before || cs.settings.typ.Name != "ecdsa-p384" {
+		t.Fatalf("a failed reload replaced the key: %v, %v", cs.settings, err)
 	}
 }
