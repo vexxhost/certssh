@@ -10,6 +10,8 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
+	"github.com/vexxhost/certssh/internal/config"
+	"github.com/vexxhost/certssh/internal/keytype"
 	"github.com/vexxhost/certssh/internal/session"
 )
 
@@ -40,11 +42,15 @@ type ContextStatus struct {
 	Session       *SessionStatus `json:"session,omitempty"`
 	Key           string         `json:"key,omitempty"`
 	KeyStorage    string         `json:"key_storage,omitempty"`
+	KeyType       string         `json:"key_type,omitempty"`
+	KeyWarning    string         `json:"key_warning,omitempty"`
 	Profiles      int            `json:"profiles"`
 	Certificates  []CertStatus   `json:"certificates,omitempty"`
 	Denied        []DeniedStatus `json:"denied,omitempty"`
 	PersonalKeys  []string       `json:"personal_keys,omitempty"`
 	PersonalState string         `json:"personal_state,omitempty"`
+	// PersonalWarnings says which enrolled keys are not offered, and why.
+	PersonalWarnings []string `json:"personal_warnings,omitempty"`
 }
 
 // SessionStatus describes a context's session.
@@ -103,7 +109,7 @@ func (a *Agent) Status() Status {
 		cst := ContextStatus{Name: cs.name, Backend: cs.cfg.BackendName(), Address: cs.cfg.Address, Profiles: len(cs.profiles)}
 		if !locked && cs == a.personalContext() {
 			set := a.personalKeys(cs, false)
-			cst.PersonalState = set.state
+			cst.PersonalState, cst.PersonalWarnings = set.state, set.warnings
 			for _, key := range set.keys {
 				cst.PersonalKeys = append(cst.PersonalKeys, key.Name+" "+ssh.FingerprintSHA256(key.PublicKey))
 			}
@@ -118,10 +124,20 @@ func (a *Agent) Status() Status {
 		if cs.key != nil {
 			cst.Key = ssh.FingerprintSHA256(cs.key.PublicKey())
 			cst.KeyStorage = cs.keyStorage
+			cst.KeyType = keytype.Of(cs.key.PublicKey()).Name
+		}
+		cst.KeyWarning = cs.keyWarning
+		if f := cs.fallback; f != nil {
+			cst.Key, cst.KeyStorage, cst.KeyType = ssh.FingerprintSHA256(f.key.PublicKey()), config.KeyMemory, keytype.Ed25519.Name
+			cst.KeyWarning = f.warning
 		}
 		for _, e := range cs.certs {
 			if !e.validAt(now) {
 				continue
+			}
+			if e.signer != cs.key && cs.fallback == nil {
+				cst.KeyWarning = fmt.Sprintf("context %q still uses certificates for an earlier %s key until they expire; certssh login replaces them",
+					cs.name, keytype.Of(e.cert.Key).Name)
 			}
 			cst.Certificates = append(cst.Certificates, CertStatus{
 				Principals: e.principals, Serial: e.cert.Serial, KeyID: e.cert.KeyId,
@@ -131,7 +147,7 @@ func (a *Agent) Status() Status {
 		}
 		for k, d := range cs.denied {
 			if now.Before(d.until) {
-				cst.Denied = append(cst.Denied, DeniedStatus{Principals: k, Reason: d.reason, RetryAfter: d.until})
+				cst.Denied = append(cst.Denied, DeniedStatus{Principals: k, Reason: d.err.Error(), RetryAfter: d.until})
 			}
 		}
 		cs.mu.Unlock()

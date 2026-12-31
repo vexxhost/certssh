@@ -119,20 +119,14 @@ func (a *Agent) Reload() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	next := map[string]*contextState{}
+	kept := map[*contextState]keySettings{}
 	for name, c := range cfg.Contexts {
+		want, err := keySettingsFor(cfg, c)
+		if err != nil {
+			return fmt.Errorf("context %q: %w", name, err)
+		}
 		if old := a.contexts[name]; old != nil && sameContext(old.cfg, c) {
-			old.mu.Lock()
-			old.sessionMod = time.Time{}
-			old.personal = nil
-			old.hostCAs = nil
-			// A key kept somewhere agent.key no longer asks for is replaced,
-			// along with the certificates signed for it.
-			if old.key != nil && !keyFits(old.keyStorage, cfg.KeyFor(c)) {
-				old.dropKeyLocked()
-				old.certs = map[string]*certEntry{}
-			}
-			old.mu.Unlock()
-			next[name] = old
+			next[name], kept[old] = old, want
 			continue
 		}
 		b, err := a.opts.Open(name, c)
@@ -143,15 +137,24 @@ func (a *Agent) Reload() error {
 		if err != nil {
 			return fmt.Errorf("context %q: %w", name, err)
 		}
+		cs.settings = want
 		next[name] = cs
 	}
-	for name, old := range a.contexts {
-		if next[name] != old {
-			old.mu.Lock()
-			old.personal = nil
+	// Nothing can fail from here on, so a bad configuration changes nothing.
+	for _, old := range a.contexts {
+		old.mu.Lock()
+		old.personal = nil
+		if want, ok := kept[old]; ok {
+			old.sessionMod = time.Time{}
+			old.hostCAs = nil
+			old.configureKeyLocked(want)
+		} else {
+			// A connection may still be waiting to use it.
+			old.retired = true
 			old.dropKeyLocked()
-			old.mu.Unlock()
+			old.certs = map[string]*certEntry{}
 		}
+		old.mu.Unlock()
 	}
 	a.cfg, a.contexts = cfg, next
 	a.upstream = a.resolveUpstream(cfg)

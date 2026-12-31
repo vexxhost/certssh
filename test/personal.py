@@ -2,7 +2,8 @@
 """Disposable personal and delegated key integration test. From the repository root, run
 BAO_BIN=bao VAULT_BIN=vault python3 test/personal.py
 Requires Go, Python 3, OpenSSL, OpenSSH >=8.9 (including sshd) and the server binaries.
-Pass --backend openbao or --backend vault to test just one server.
+Pass --backend openbao or --backend vault to test just one server, and --v09 with
+a certssh 0.9 binary to check that it can share an index with this version.
 """
 
 import argparse
@@ -165,7 +166,7 @@ def exercise_leases(api, root, addr, work, stack, oid, certssh, env, ssh):
     print('PASS: short OIDC lease expired without automatic renewal; fresh SSH denied', flush=True)
 
 
-def exercise(backend, binary, certssh, work, stack):
+def exercise(backend, binary, certssh, work, stack, v09=None):
     print(f'== {backend}', flush=True)
     env = dict(PATH=os.environ['PATH'], HOME=str(work), CERTSSH_SYSTEM_CONFIG='',
                SSH_AUTH_SOCK=str(work / '.certssh/agent.sock'))
@@ -249,8 +250,8 @@ contexts:
     def keys(*args):
         return subprocess.check_output([certssh, 'keys', *args], env=env, text=True)
 
-    def keygen(path, kind='ed25519'):
-        subprocess.run(['ssh-keygen', '-q', '-t', kind, '-N', '', '-f', path], env=env, check=True)
+    def keygen(path, kind='ed25519', *args):
+        subprocess.run(['ssh-keygen', '-q', '-t', kind, *args, '-N', '', '-f', path], env=env, check=True)
         return ' '.join(Path(str(path) + '.pub').read_text().split()[:2])
 
     login(alice)
@@ -289,10 +290,21 @@ contexts:
     assert metadata['type'] == 'rsa-2048' and metadata['latest_version'] == 1
     assert not metadata['exportable'] and not metadata['allow_plaintext_backup']
 
+    # A policy from before P-384 was the default refuses the new type. That is
+    # an error naming the fix, never a key of another type.
+    policy = (ROOT / 'examples/personal.hcl').read_text()
+    older = policy.replace('"ecdsa-p384", ', '').replace('"sha2-384", ', '')
+    assert older != policy
+    api(root, 'PUT', 'sys/policies/acl/personal', {'policy': older})
+    result = subprocess.run([certssh, 'keys', 'generate', 'new'], env=env, capture_output=True, text=True)
+    assert result.returncode and 'ecdsa-p384' in result.stderr and '-type' in result.stderr, result.stderr
+    assert 'new' not in keys('list')
+    api(root, 'PUT', 'sys/policies/acl/personal', {'policy': policy})
+
     login(alice)
     print('PASS: import, generation and policy isolation', flush=True)
 
-    def offered():
+    def offered(env=env):
         result = subprocess.run(['ssh-add', '-L'], env=env, capture_output=True, text=True)
         if result.returncode == 1 and 'no identities' in result.stdout:
             return []
@@ -328,10 +340,16 @@ UsePAM no
 StrictModes no
 LogLevel ERROR
 ''')
-    start(shutil.which('sshd') or '/usr/sbin/sshd', '-D', '-e', '-f', sshd_config)
+    sshd = shutil.which('sshd') or '/usr/sbin/sshd'
+    # OpenSSH 9.8+ refuses connections from an address after a few failed logins.
+    option = 'PerSourcePenalties=no'
+    if subprocess.run([sshd, '-t', '-f', sshd_config, '-o', option], capture_output=True).returncode == 0:
+        start(sshd, '-D', '-e', '-f', sshd_config, '-o', option)
+    else:
+        start(sshd, '-D', '-e', '-f', sshd_config)
     ready((work / 'sshd.pid').exists)
 
-    def ssh(success=True):
+    def ssh(success=True, env=env):
         result = subprocess.run(['ssh', '-F', '/dev/null', '-p', str(ssh_port),
                                  '-o', 'BatchMode=yes', '-o', 'IdentityFile=none',
                                  '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={known}',
@@ -352,17 +370,90 @@ LogLevel ERROR
     authorized.write_text(rsa + '\n')
     ssh()
     # Exercise stdin import and verify that multiple keys retain index order.
-    with tempfile.TemporaryDirectory(dir=work) as src:
-        private = Path(src) / 'existing'
-        imported = keygen(private, 'rsa')
-        subprocess.run([certssh, 'keys', 'import', 'personal', '-'], env=env,
-                       input=private.read_bytes(), check=True, stdout=subprocess.DEVNULL)
-    assert keys('public', 'personal').strip() == imported
+    imported = []
+    for name, *kind in [('personal', 'rsa'), ('p384', 'ecdsa', '-b', '384')]:
+        with tempfile.TemporaryDirectory(dir=work) as src:
+            private = Path(src) / 'existing'
+            imported.append(keygen(private, *kind))
+            subprocess.run([certssh, 'keys', 'import', name, '-'], env=env,
+                           input=private.read_bytes(), check=True, stdout=subprocess.DEVNULL)
+        assert keys('public', name).strip() == imported[-1]
 
-    assert offered() == [rsa, imported]
-    authorized.write_text(imported + '\n')
-    ssh()
+    assert offered() == [rsa, *imported]
+    for pub in imported:
+        authorized.write_text(pub + '\n')
+        ssh()
     print('PASS: fresh agent, SSH, remove/add and owner switch', flush=True)
+
+    # Moving to P-384 one server at a time: every key is offered, and a server
+    # that knows only one of them accepts the login.
+    keys('generate', 'old', '-type', 'ed25519')
+    keys('generate', 'new')
+    mixed = [keys('public', name).strip() for name in ['old', 'new']]
+    assert [pub.split()[0] for pub in mixed] == ['ssh-ed25519', 'ecdsa-sha2-nistp384']
+    assert offered() == [rsa, *imported, *mixed]
+    for pub in mixed:
+        authorized.write_text(pub + '\n')
+        ssh()
+
+    # A type this version does not know hides only itself.
+    entries = api(bob, 'GET', index + b)['data']['data']['keys']
+    assert entries == ['work', 'personal', 'v2--p384', 'old', 'v2--new'], entries
+    api(root, 'PUT', f'ssh-keys/keys/{b}-p256', {'type': 'ecdsa-p256'})
+    api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': ['p256', *entries]}})
+    result = subprocess.run([certssh, 'keys', 'list'], env=env, capture_output=True, text=True, check=True)
+    assert 'ecdsa-p256' in result.stderr and len(result.stdout.splitlines()) == 5, result
+    assert offered() == [rsa, *imported, *mixed]
+    api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': entries}})
+    keys('list')
+    # A deleted P-384 key hides nothing, even if the policy lists exact paths.
+    exact = policy.replace('ssh-keys/keys/{{identity.entity.id}}-*', 'ssh-keys/keys/{{identity.entity.id}}-work')
+    assert exact != policy
+    api(root, 'PUT', 'sys/policies/acl/personal', {'policy': exact + '''
+path "ssh-keys/keys/{{identity.entity.id}}-deleted" { capabilities = ["read"] }
+'''})
+    api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': ['work', 'v2--deleted']}})
+    api(bob, 'GET', f'ssh-keys/keys/{b}-v2--deleted', deny=True)
+    assert [line.split()[0] for line in keys('list').splitlines()] == ['work']
+    api(root, 'PUT', 'sys/policies/acl/personal', {'policy': policy})
+    api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': entries}})
+    print('PASS: mixed key types, one key per server, unknown type skipped', flush=True)
+
+    if v09:
+        old_env = dict(env, SSH_AUTH_SOCK=str(work / 'v09.sock'))
+
+        def old(*args):
+            return subprocess.run([v09, 'keys', *args], env=old_env, capture_output=True, text=True)
+
+        def names(result):
+            assert result.returncode == 0, result.stderr
+            return [line.split()[0] for line in result.stdout.splitlines()]
+
+        start(v09, 'agent', '-upstream', 'none', '-socket', old_env['SSH_AUTH_SOCK'])
+        ready(Path(old_env['SSH_AUTH_SOCK']).is_socket)
+        # 0.9 offers the keys it can read, logs in with them, and ignores P-384.
+        assert names(old('list')) == ['work', 'personal', 'old']
+        assert offered(old_env) == [rsa, imported[0], mixed[0]]
+        for pub in [rsa, imported[0], mixed[0]]:
+            authorized.write_text(pub + '\n')
+            ssh(env=old_env)
+        authorized.write_text(mixed[1] + '\n')
+        ssh(False, env=old_env)
+        ssh()
+        # Its edits keep the entries it does not understand.
+        assert old('generate', 'from-v09', '-type', 'ed25519').returncode == 0
+        assert old('remove', 'old').returncode == 0
+        assert old('add', 'old').returncode == 0
+        assert names(old('list')) == ['work', 'personal', 'from-v09', 'old']
+        assert [line.split()[0] for line in keys('list').splitlines()] == ['work', 'personal', 'p384', 'new', 'from-v09', 'old']
+        assert old('generate', 'new', '-type', 'ed25519').returncode  # the name is taken
+        # Without the prefix, one P-384 key hides all the others from 0.9.
+        entries = api(bob, 'GET', index + b)['data']['data']['keys']
+        api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': [e.removeprefix('v2--') for e in entries]}})
+        result = old('list')
+        assert result.returncode and 'unsupported Transit key type' in result.stderr, result
+        api(bob, 'PUT', index + b, {'data': {'version': 1, 'keys': entries}})
+        print('PASS: certssh 0.9 shares the index, offers its keys and ignores P-384', flush=True)
 
     issue = setup_claims(api, root, work)
     oid, other = str(uuid.uuid4()), str(uuid.uuid4())
@@ -372,6 +463,7 @@ LogLevel ERROR
     assert not keys('list').strip()
     keys('generate', 'work')
     public = keys('public', 'work').strip()
+    assert public.startswith('ecdsa-sha2-nistp384 '), public
     delegated, agent_id = issue('agents', oid)
     assert human_id != agent_id
 
@@ -379,7 +471,7 @@ LogLevel ERROR
     index = 'certssh-index-v2/data/certssh/users/' + oid
     key = f'ssh-keys-v2/keys/{oid}-work'
     sign = f'ssh-keys-v2/sign/{oid}-work'
-    challenge = {'input': 'YQ==', 'key_version': 1}
+    challenge = {'input': 'YQ==', 'key_version': 1, 'hash_algorithm': 'sha2-384'}
     keys('remove', 'work')
     assert not offered()
     assert api(delegated, 'PUT', sign, challenge)['data']['signature']
@@ -450,6 +542,7 @@ if __name__ == '__main__':
     servers = {'openbao': os.getenv('BAO_BIN', 'bao'), 'vault': os.getenv('VAULT_BIN', 'vault')}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=servers)
+    parser.add_argument('--v09', metavar='CERTSSH')
     args = parser.parse_args()
     if not __debug__:
         parser.error('Run this test without Python optimization so assertions are enabled')
@@ -458,4 +551,4 @@ if __name__ == '__main__':
         subprocess.run(['go', 'build', '-o', certssh, './cmd/certssh'], cwd=ROOT, check=True)
         for backend in [args.backend] if args.backend else servers:
             with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
-                exercise(backend, servers[backend], certssh, Path(temp), stack)
+                exercise(backend, servers[backend], certssh, Path(temp), stack, args.v09)

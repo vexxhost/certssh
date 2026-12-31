@@ -110,12 +110,18 @@ func cmdStatus(g *globals, args []string) error {
 			case "memory":
 				where = " (in memory)"
 			}
-			fmt.Fprintf(w, "Key\t%s%s\n", c.Key, where)
+			fmt.Fprintf(w, "Key\t%s%s\n", strings.TrimSpace(c.KeyType+" "+c.Key), where)
+		}
+		if c.KeyWarning != "" {
+			fmt.Fprintf(w, "WARNING\t%s\n", c.KeyWarning)
 		}
 		if c.PersonalState != "" || len(c.PersonalKeys) > 0 {
 			fmt.Fprintf(w, "Personal keys\t%d (%s)\n", len(c.PersonalKeys), c.PersonalState)
 			for _, key := range c.PersonalKeys {
 				fmt.Fprintf(w, "\t%s\n", key)
+			}
+			for _, warning := range c.PersonalWarnings {
+				fmt.Fprintf(w, "WARNING\t%s\n", warning)
 			}
 		}
 		fmt.Fprintf(w, "Profiles\t%d\n", c.Profiles)

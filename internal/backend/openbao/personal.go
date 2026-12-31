@@ -2,14 +2,18 @@ package openbao
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"regexp"
 	"slices"
 	"strconv"
@@ -146,34 +150,87 @@ func (b *Backend) readIndex(ctx context.Context, s *backend.Session, owner strin
 	return names, version, nil
 }
 
+// newerPrefix marks the index entry of a key whose type certssh 0.9 cannot
+// read. That version offers no key at all if it finds one, but skips a name with
+// no Transit key and keeps it when it edits the index. So it looks for
+// <owner>-v2--<name>, finds nothing, and goes on to the keys it can read. The
+// Transit key itself has no prefix.
+const newerPrefix = "v2--"
+
+// readableByV09 reports whether certssh 0.9 can read keys of this type.
+func readableByV09(k ssh.PublicKey) bool {
+	return k.Type() == ssh.KeyAlgoED25519 || k.Type() == ssh.KeyAlgoRSA
+}
+
+// errUnknownType is for a sound Transit key of a type this version cannot use.
+type errUnknownType struct{ name, kind string }
+
+func (e errUnknownType) Error() string {
+	return fmt.Sprintf("personal key %q has type %q, which this version of certssh does not support; upgrade certssh to use it", e.name, e.kind)
+}
+
+// readEntry reads the key an index entry stands for.
+func (b *Backend) readEntry(ctx context.Context, s *backend.Session, owner, entry string) (backend.PersonalKey, error) {
+	if name, ok := strings.CutPrefix(entry, newerPrefix); ok && backend.ValidKeyName(name) {
+		key, err := b.readPersonalKey(ctx, s, owner, name)
+		if err != nil || (key.PublicKey != nil && !readableByV09(key.PublicKey)) {
+			return key, err
+		}
+		// Either that key is gone, or this is not a marked entry: 0.9 allowed
+		// names that start with the prefix. A policy that lists exact key paths
+		// denies the second read.
+		key, err = b.readPersonalKey(ctx, s, owner, entry)
+		if errors.Is(err, backend.ErrDenied) {
+			return backend.PersonalKey{}, nil
+		}
+		return key, err
+	}
+	return b.readPersonalKey(ctx, s, owner, entry)
+}
+
 // PersonalKeys preserves the owner's order while bounding parallel Transit
-// requests. A removed Transit key may still have an entry in the index.
-func (b *Backend) PersonalKeys(ctx context.Context, s *backend.Session) ([]backend.PersonalKey, error) {
+// requests. A removed Transit key may still have an entry in the index. A key of
+// an unknown type is left out with a warning, so that it does not hide the rest;
+// any other problem with a key fails the whole list.
+func (b *Backend) PersonalKeys(ctx context.Context, s *backend.Session) ([]backend.PersonalKey, []string, error) {
 	owner, err := b.PersonalOwner(ctx, s)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	names, _, err := b.readIndex(ctx, s, owner)
+	entries, _, err := b.readIndex(ctx, s, owner)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	keys := make([]backend.PersonalKey, len(names))
+	found := make([]backend.PersonalKey, len(entries))
+	skipped := make([]string, len(entries))
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(4)
-	for i, name := range names {
+	for i, entry := range entries {
 		g.Go(func() error {
-			key, err := b.readPersonalKey(ctx, s, owner, name)
-			if err != nil {
-				return fmt.Errorf("reading personal key %q: %w", name, err)
+			key, err := b.readEntry(ctx, s, owner, entry)
+			var unknown errUnknownType
+			if errors.As(err, &unknown) {
+				skipped[i] = unknown.Error()
+				return nil
 			}
-			keys[i] = key
+			if err != nil {
+				return fmt.Errorf("reading personal key %q: %w", entry, err)
+			}
+			found[i] = key
 			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return slices.DeleteFunc(keys, func(k backend.PersonalKey) bool { return k.PublicKey == nil }), nil
+	var keys []backend.PersonalKey
+	for _, k := range found {
+		// A name can be in the index both with and without the prefix.
+		if k.PublicKey != nil && !slices.ContainsFunc(keys, func(o backend.PersonalKey) bool { return o.Name == k.Name }) {
+			keys = append(keys, k)
+		}
+	}
+	return keys, slices.Compact(slices.DeleteFunc(skipped, func(w string) bool { return w == "" })), nil
 }
 
 func (b *Backend) readPersonalKey(ctx context.Context, s *backend.Session, owner, name string) (backend.PersonalKey, error) {
@@ -202,6 +259,12 @@ func (b *Backend) readPersonalKey(ctx context.Context, s *backend.Session, owner
 	latest, _ := versions[strconv.Itoa(version)].(map[string]any)
 	encoded, _ := latest["public_key"].(string)
 	kind, _ := d["type"].(string)
+	if kind == "" {
+		return key, errors.New("missing Transit key type")
+	}
+	if !slices.Contains(backend.PersonalKeyTypes, kind) {
+		return key, errUnknownType{name, kind}
+	}
 	pub, err := transitPublicKey(kind, encoded)
 	if err != nil {
 		return key, err
@@ -217,12 +280,15 @@ func transitPublicKey(kind, encoded string) (ssh.PublicKey, error) {
 			return nil, errors.New("invalid Transit Ed25519 public key")
 		}
 		return ssh.NewPublicKey(ed25519.PublicKey(pub))
-	case "rsa-2048", "rsa-3072", "rsa-4096":
-		block, rest := pem.Decode([]byte(encoded))
-		if block == nil || block.Type != "PUBLIC KEY" || len(rest) > 0 {
-			return nil, errors.New("invalid Transit RSA public key PEM")
+	case "ecdsa-p384":
+		pub, err := publicKeyPEM(encoded)
+		k, ok := pub.(*ecdsa.PublicKey)
+		if err != nil || !ok || k.Curve != elliptic.P384() {
+			return nil, errors.New("invalid Transit ECDSA P-384 public key")
 		}
-		pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+		return ssh.NewPublicKey(k)
+	case "rsa-2048", "rsa-3072", "rsa-4096":
+		pub, err := publicKeyPEM(encoded)
 		r, ok := pub.(*rsa.PublicKey)
 		if err != nil || !ok || kind != fmt.Sprintf("rsa-%d", r.N.BitLen()) {
 			return nil, errors.New("invalid Transit RSA public key or key size")
@@ -233,8 +299,27 @@ func transitPublicKey(kind, encoded string) (ssh.PublicKey, error) {
 	}
 }
 
+func publicKeyPEM(encoded string) (any, error) {
+	block, rest := pem.Decode([]byte(encoded))
+	if block == nil || block.Type != "PUBLIC KEY" || len(rest) > 0 {
+		return nil, errors.New("invalid Transit public key PEM")
+	}
+	return x509.ParsePKIXPublicKey(block.Bytes)
+}
+
+// sshECDSA turns the ASN.1 signature Transit returns into the two integers SSH
+// expects (RFC 5656 section 3.1.2).
+func sshECDSA(der []byte) ([]byte, error) {
+	var sig struct{ R, S *big.Int }
+	if rest, err := asn1.Unmarshal(der, &sig); err != nil || len(rest) > 0 {
+		return nil, errors.New("invalid Transit ECDSA signature")
+	}
+	return ssh.Marshal(sig), nil
+}
+
 // SignPersonal pins both the request and the returned signature to the key
-// version advertised to SSH. Transit defaults to PSS, which SSH does not use.
+// version advertised to SSH. Transit defaults to PSS for RSA and to SHA-256 for
+// every ECDSA curve, neither of which SSH uses with these keys.
 func (b *Backend) SignPersonal(ctx context.Context, s *backend.Session, k backend.PersonalKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
 	if !backend.ValidKeyName(k.Name) || k.PublicKey == nil || k.Version < 1 {
 		return nil, errors.New("invalid personal key")
@@ -244,6 +329,9 @@ func (b *Backend) SignPersonal(ctx context.Context, s *backend.Session, k backen
 	switch {
 	case k.PublicKey.Type() == ssh.KeyAlgoED25519 && flags == 0:
 		format = ssh.KeyAlgoED25519
+	case k.PublicKey.Type() == ssh.KeyAlgoECDSA384 && flags == 0:
+		format = ssh.KeyAlgoECDSA384
+		req["hash_algorithm"] = "sha2-384"
 	case k.PublicKey.Type() == ssh.KeyAlgoRSA && flags == agent.SignatureFlagRsaSha256:
 		format = ssh.KeyAlgoRSASHA256
 		req["hash_algorithm"] = "sha2-256"
@@ -269,7 +357,11 @@ func (b *Backend) SignPersonal(ctx context.Context, s *backend.Session, k backen
 	path := b.ctx.KeysFor(s.Persona).TransitMount + "/sign/" + transitName(owner, k.Name)
 	secret, err := c.Logical().WriteWithContext(ctx, path, req)
 	if err != nil {
-		return nil, b.classify(ctx, s, err)
+		err = b.classify(ctx, s, err)
+		if errors.Is(err, backend.ErrDenied) && format == ssh.KeyAlgoECDSA384 {
+			err = fmt.Errorf(`%w; the policy must allow hash_algorithm "sha2-384"`, err)
+		}
+		return nil, err
 	}
 	if secret == nil || positiveInt(secret.Data["key_version"]) != k.Version {
 		return nil, errors.New("missing or incorrect Transit signature version")
@@ -279,6 +371,11 @@ func (b *Backend) SignPersonal(ctx context.Context, s *backend.Session, k backen
 	blob, err := base64.StdEncoding.DecodeString(encoded)
 	if !ok || err != nil {
 		return nil, errors.New("invalid Transit signature encoding or version")
+	}
+	if format == ssh.KeyAlgoECDSA384 {
+		if blob, err = sshECDSA(blob); err != nil {
+			return nil, err
+		}
 	}
 	sig := &ssh.Signature{Format: format, Blob: blob}
 	if err := k.PublicKey.Verify(data, sig); err != nil {

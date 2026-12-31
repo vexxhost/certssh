@@ -46,7 +46,7 @@ func (a *Agent) certificateFor(res resolution, host string) (*certEntry, error) 
 	switch {
 	case (errors.Is(err, session.ErrNoSession) || errors.Is(err, backend.ErrSessionExpired)) && a.loginOnDemand(res.cs, host):
 		e, err = get()
-	case errors.Is(err, backend.ErrDenied) && a.refreshGroups(res.cs, host):
+	case errors.Is(err, backend.ErrDenied) && !errors.Is(err, backend.ErrKeyRefused) && a.refreshGroups(res.cs, host):
 		e, err = get()
 	}
 	return e, err

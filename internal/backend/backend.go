@@ -14,6 +14,9 @@ import (
 var (
 	// ErrDenied means the CA refused to sign for the requested principals.
 	ErrDenied = errors.New("permission denied")
+	// ErrKeyRefused means the signing role does not accept this type of key,
+	// whatever the principals. It comes together with ErrDenied.
+	ErrKeyRefused = errors.New("the signing role does not accept this type of key")
 	// ErrSessionExpired means the session can no longer be used and the
 	// user has to log in again.
 	ErrSessionExpired = errors.New("session expired")

@@ -35,7 +35,7 @@ func TestKeysUsage(t *testing.T) {
 		{[]string{"owner", "other"}, "wrong number"},
 		{[]string{"add", "../other"}, "key names"},
 		{[]string{"remove"}, "wrong number"},
-		{[]string{"generate", "work", "-type", "rsa-1024"}, "-type must be"},
+		{[]string{"generate", "work", "-type", "rsa-1024"}, "-type: key type \"rsa-1024\" must be one of ecdsa-p384, ed25519"},
 		{[]string{"public", "work", "extra"}, "wrong number"},
 		{[]string{"import", "work", "-----BEGIN OPENSSH PRIVATE KEY-----\nSENSITIVE"}, "key file path"},
 		{[]string{"import", "work", "-", "-passphrase", "SENSITIVE"}, "not defined"},
@@ -154,8 +154,8 @@ type testKeys struct {
 	removed string
 }
 
-func (b *testKeys) PersonalKeys(context.Context, *backend.Session) ([]backend.PersonalKey, error) {
-	return []backend.PersonalKey{b.key}, nil
+func (b *testKeys) PersonalKeys(context.Context, *backend.Session) ([]backend.PersonalKey, []string, error) {
+	return []backend.PersonalKey{b.key}, nil, nil
 }
 
 func (b *testKeys) RemovePersonal(_ context.Context, _ *backend.Session, name string) error {

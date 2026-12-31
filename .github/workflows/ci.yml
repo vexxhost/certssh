@@ -157,8 +157,13 @@ jobs:
       - run: ./test/e2e.sh
         env:
           BAO_BIN: /usr/bin/bao
+      - name: Download certssh 0.9.0, which must be able to share a key index
+        run: |
+          curl -fsSLo v09.tar.gz https://github.com/vexxhost/certssh/releases/download/v0.9.0/certssh_0.9.0_linux_amd64.tar.gz
+          echo "d59d5737d62533f7263849495ed52c69b3e9fe68733b0f64213e9a7bd31f87be  v09.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/v09" && tar xzf v09.tar.gz -C "$RUNNER_TEMP/v09" certssh
       - name: Personal keys with two separate OpenBao identities
-        run: python3 test/personal.py --backend openbao
+        run: python3 test/personal.py --backend openbao --v09 "$RUNNER_TEMP/v09/certssh"
         env:
           BAO_BIN: /usr/bin/bao
 

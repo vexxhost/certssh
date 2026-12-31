@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,11 +17,14 @@ import (
 
 	"github.com/vexxhost/certssh/internal/backend"
 	"github.com/vexxhost/certssh/internal/config"
+	"github.com/vexxhost/certssh/internal/keytype"
 )
 
 type personalBackend struct {
 	backend.Backend
 	key                  ssh.Signer
+	second               ssh.Signer // another enrolled key, if set
+	warnings             []string
 	lists, signs, logins atomic.Int32
 	renews               atomic.Int32
 	denied               bool
@@ -27,18 +32,25 @@ type personalBackend struct {
 	beforeRefresh        func()
 }
 
-func (p *personalBackend) PersonalKeys(context.Context, *backend.Session) ([]backend.PersonalKey, error) {
+func (p *personalBackend) PersonalKeys(context.Context, *backend.Session) ([]backend.PersonalKey, []string, error) {
 	p.lists.Add(1)
-	return []backend.PersonalKey{{Name: "work", Version: 1, Owner: "owner", PublicKey: p.key.PublicKey()}}, nil
+	keys := []backend.PersonalKey{{Name: "work", Version: 1, Owner: "owner", PublicKey: p.key.PublicKey()}}
+	if p.second != nil {
+		keys = append(keys, backend.PersonalKey{Name: "second", Version: 1, Owner: "owner", PublicKey: p.second.PublicKey()})
+	}
+	return keys, p.warnings, nil
 }
 
-func (p *personalBackend) SignPersonal(_ context.Context, _ *backend.Session, _ backend.PersonalKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
+func (p *personalBackend) SignPersonal(_ context.Context, _ *backend.Session, k backend.PersonalKey, data []byte, _ agent.SignatureFlags) (*ssh.Signature, error) {
 	p.signs.Add(1)
 	if p.beforeSign != nil {
 		p.beforeSign()
 	}
 	if p.denied {
 		return nil, backend.ErrDenied
+	}
+	if k.Name == "second" {
+		return p.second.Sign(rand.Reader, data)
 	}
 	return p.key.Sign(rand.Reader, data)
 }
@@ -75,7 +87,54 @@ func personalEnv(t *testing.T) (*env, *personalBackend) {
 
 func TestPersonalOpenSSH(t *testing.T) {
 	requireSSH(t)
+	t.Run("ed25519", func(t *testing.T) {
+		e, p := personalEnv(t)
+		checkPersonalOpenSSH(t, e, p)
+	})
+	t.Run("ecdsa-p384", func(t *testing.T) {
+		e, p := personalEnv(t)
+		var err error
+		if p.key, err = keytype.ECDSAP384.Generate(); err != nil {
+			t.Fatal(err)
+		}
+		checkPersonalOpenSSH(t, e, p)
+	})
+}
+
+// Moving to P-384 one server at a time: both keys are offered, and a server
+// that knows only one of them accepts it.
+func TestMixedPersonalKeyTypes(t *testing.T) {
+	requireSSH(t)
 	e, p := personalEnv(t)
+	var err error
+	if p.second, err = keytype.ECDSAP384.Generate(); err != nil {
+		t.Fatal(err)
+	}
+	p.warnings = []string{"personal key \"future\" is not supported"}
+	logs := captureLog(e)
+	for i, known := range []ssh.Signer{p.key, p.second} {
+		srv, _ := e.server([]string{"outside"}, "", known.PublicKey(), true)
+		if err := e.ssh(srv, "outside"); err != nil {
+			t.Fatalf("server that knows only %s: %v", known.PublicKey().Type(), err)
+		}
+		// The key the server does not know came first, or there was none.
+		if got := srv.tries(); len(got) != i+1 {
+			t.Fatalf("server that knows only %s was offered %v", known.PublicKey().Type(), got)
+		}
+	}
+	st := contextStatus(e)
+	if len(st.PersonalKeys) != 2 || !slices.Equal(st.PersonalWarnings, p.warnings) {
+		t.Fatalf("status %+v", st)
+	}
+	e.agent.contexts["test"].personal = nil // as after a minute
+	contextStatus(e)
+	if n := strings.Count(logs.String(), "is not supported"); n != 1 {
+		t.Fatalf("warned %d times:\n%s", n, logs)
+	}
+}
+
+func checkPersonalOpenSSH(t *testing.T, e *env, p *personalBackend) {
+	t.Helper()
 	srv, _ := e.server([]string{"outside"}, "", p.key.PublicKey(), true)
 	if err := e.ssh(srv, "outside"); err != nil {
 		t.Fatal(err)

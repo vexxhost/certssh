@@ -28,12 +28,12 @@ const keysUsage = `Usage: certssh keys <command> (current context)
   owner                        Print the effective key owner UUID
 
 Human login only:
-  generate <name> [-type type] Generate a non-exportable Transit key (default ed25519)
+  generate <name> [-type type] Generate a non-exportable Transit key (default ecdsa-p384)
   import <name> <path|->       Import a private key from a trusted file or stdin
   remove <name>                Hide a key from the index; this is NOT revocation
   add <name>                   Re-enroll an existing Transit key you own
 
-Types: ed25519, rsa-2048, rsa-3072, rsa-4096.
+Types: ecdsa-p384, ed25519, rsa-2048, rsa-3072, rsa-4096.
 Encrypted imports prompt for the passphrase on a terminal.
 `
 
@@ -62,7 +62,7 @@ func cmdKeys(g *globals, args []string) error {
 	case "import":
 		want = 2
 	case "generate":
-		fs.StringVar(&keyType, "type", "ed25519", "Transit key type")
+		fs.StringVar(&keyType, "type", backend.PersonalKeyTypes[0], "Transit key type")
 	case "public", "add", "remove":
 	default:
 		return errors.New("unknown keys command (see certssh keys -h)")
@@ -72,10 +72,8 @@ func cmdKeys(g *globals, args []string) error {
 		return err
 	}
 	if action == "generate" {
-		switch keyType {
-		case "ed25519", "rsa-2048", "rsa-3072", "rsa-4096":
-		default:
-			return errors.New("-type must be ed25519, rsa-2048, rsa-3072 or rsa-4096")
+		if err := backend.CheckPersonalKeyType(keyType); err != nil {
+			return fmt.Errorf("-type: %w", err)
 		}
 	}
 	if len(pos) != want {
@@ -150,9 +148,12 @@ func runKeys(g *globals, b backend.PersonalKeys, s *backend.Session, action, key
 		_, err = fmt.Fprintf(g.out, "owner: %s\n", owner)
 		return err
 	case "list", "public":
-		keys, err := b.PersonalKeys(ctx, s)
+		keys, warnings, err := b.PersonalKeys(ctx, s)
 		if err != nil {
 			return err
+		}
+		for _, w := range warnings {
+			fmt.Fprintln(g.errOut, "warning:", w)
 		}
 		for _, k := range keys {
 			if action == "list" {

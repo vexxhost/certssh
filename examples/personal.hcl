@@ -24,7 +24,7 @@ path "ssh-keys/wrapping_key" {
 path "ssh-keys/keys/{{identity.entity.id}}-*" {
   capabilities = ["read", "create", "update"]
   allowed_parameters = {
-    "type"                   = ["ed25519", "rsa-2048", "rsa-3072", "rsa-4096"]
+    "type"                   = ["ecdsa-p384", "ed25519", "rsa-2048", "rsa-3072", "rsa-4096"]
     "exportable"             = [false]
     "allow_plaintext_backup" = [false]
     "ciphertext"             = []
@@ -40,7 +40,7 @@ path "ssh-keys/sign/{{identity.entity.id}}-*" {
   allowed_parameters = {
     "input"               = []
     "key_version"         = []
-    "hash_algorithm"      = ["sha2-256", "sha2-512"]
+    "hash_algorithm"      = ["sha2-256", "sha2-384", "sha2-512"]
     "signature_algorithm" = ["pkcs1v15"]
   }
 }

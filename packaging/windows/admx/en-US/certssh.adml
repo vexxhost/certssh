@@ -52,10 +52,25 @@ TPM if available: in the TPM, where the key can be used but never read or copied
 TPM only: in the TPM; devices without a TPM 2.0 get no certificates.
 Memory: in the agent's memory.
 
-TPM keys are ECDSA P-256, which OpenSSH has accepted since 5.7.</string>
+TPM keys are ECDSA P-384, or P-256 with a warning in certssh status when the TPM does not support P-384. A TPM cannot hold an Ed25519 key, so "TPM if available" keeps one in memory: see "Type of the SSH key" and "Use Ed25519 while a signing role refuses P-384".</string>
       <string id="KeyStorage_TPMPreferred">TPM if available, otherwise memory</string>
       <string id="KeyStorage_TPM">TPM only</string>
       <string id="KeyStorage_Memory">Memory</string>
+
+      <string id="KeyType">Type of the SSH key</string>
+      <string id="KeyType_Help">The type of key the agent creates for its certificates. Versions 0.9 and earlier ignore this setting.
+
+ECDSA P-384: the default when not configured. A signing role that sets allowed_user_key_lengths must allow it. Choosing it here also turns off "Use Ed25519 while a signing role refuses P-384", unless that is enabled there or in the user's own settings. To require P-384, choose it here and disable that policy.
+Ed25519: for signing roles that do not allow P-384 yet. A TPM cannot hold this type, so with "TPM if available" the key is in memory, and with "TPM only" devices get no certificates.</string>
+      <string id="KeyType_P384">ECDSA P-384</string>
+      <string id="KeyType_Ed25519">Ed25519</string>
+
+      <string id="KeyTypeFallback">Use Ed25519 while a signing role refuses P-384</string>
+      <string id="KeyTypeFallback_Help">When a signing role refuses the type of an ECDSA P-384 key, the agent can use an Ed25519 key in memory until the role allows P-384. certssh status and the agent's log show a warning meanwhile. certssh 1.0 removes this setting. Versions 0.9 and earlier ignore it.
+
+When enabled, the agent does so. When disabled, such a role gives no certificates for P-384 keys. When not configured, each user's own setting applies, and by default the agent does so only where no key type is chosen.
+
+With "TPM only" key storage the agent never uses the Ed25519 key, because a TPM cannot hold it.</string>
 
       <string id="UnknownHost">Certificates offered to unrecognized hosts</string>
       <string id="UnknownHost_Help">What the agent offers to a host it cannot identify from its host certificate, known_hosts or a profile.
@@ -88,6 +103,9 @@ All: every certificate the agent holds.</string>
       </presentation>
       <presentation id="UnknownHost">
         <dropdownList refId="UnknownHost" noSort="true" defaultItem="0">Offer:</dropdownList>
+      </presentation>
+      <presentation id="KeyType">
+        <dropdownList refId="KeyType" noSort="true" defaultItem="0">Key type:</dropdownList>
       </presentation>
     </presentationTable>
   </resources>

@@ -3,7 +3,9 @@ package openbao
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -203,6 +205,129 @@ func TestTokenLoginSignRenewLogout(t *testing.T) {
 	_, err = b.Sign(ctx, sess, backend.SignRequest{PublicKey: key, Principals: []string{"env:infra"}, Role: "human"})
 	if !errors.Is(err, backend.ErrSessionExpired) {
 		t.Fatalf("signing after logout: got %v, want ErrSessionExpired", err)
+	}
+}
+
+func p384PubKey(t *testing.T) ssh.PublicKey {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := ssh.NewPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func TestSigningRoleKeyTypes(t *testing.T) {
+	address, root := startBao(t)
+	setupSSH(t, root) // an Ed25519 CA
+	b, err := New("test", &config.Context{Address: address})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &backend.Session{Token: userToken(t, root), ExpiresAt: time.Now().Add(time.Hour)}
+	sign := func(key ssh.PublicKey) (*ssh.Certificate, error) {
+		return b.Sign(t.Context(), sess, backend.SignRequest{PublicKey: key, Principals: []string{"env:infra"}, Role: "human"})
+	}
+	for _, tc := range []struct {
+		lengths       map[string]any
+		p384, ed25519 bool
+	}{
+		{nil, true, true},
+		{map[string]any{"ed25519": 0}, false, true},
+		{map[string]any{"ed25519": 0, "ec": 256}, false, true},
+		{map[string]any{"ed25519": 0, "ec": 384}, true, true},
+		{map[string]any{"ec": []int{256, 384}}, true, false},
+	} {
+		write(t, root, "ssh-client-signer/roles/human", map[string]any{
+			"key_type": "ca", "allow_user_certificates": true, "allowed_users": "env:infra", "allowed_user_key_lengths": tc.lengths,
+		})
+		for _, k := range []struct {
+			ssh.PublicKey
+			allowed bool
+		}{{p384PubKey(t), tc.p384}, {pubKey(t), tc.ed25519}} {
+			cert, err := sign(k.PublicKey)
+			switch {
+			case k.allowed && (err != nil || cert.SignatureKey.Type() != ssh.KeyAlgoED25519):
+				t.Errorf("role %v, %s: %v", tc.lengths, k.Type(), err)
+			case !k.allowed && (!errors.Is(err, backend.ErrKeyRefused) || !errors.Is(err, backend.ErrDenied)):
+				t.Errorf("role %v, %s: got %v, want ErrKeyRefused", tc.lengths, k.Type(), err)
+			}
+		}
+	}
+}
+
+// malformedKey is not a key any server can parse.
+type malformedKey struct{ ssh.PublicKey }
+
+func (malformedKey) Marshal() []byte { return []byte("nonsense") }
+
+// The agent answers a refused key type with another key, so no other failure of
+// a P-384 request may look like one, even on a role that also refuses P-384.
+func TestOtherSigningFailuresAreNotKeyRefusals(t *testing.T) {
+	address, root := startBao(t)
+	setupSSH(t, root)
+	b, err := New("test", &config.Context{Address: address})
+	if err != nil {
+		t.Fatal(err)
+	}
+	down, err := New("test", &config.Context{Address: fmt.Sprintf("http://127.0.0.1:%d", freePort(t))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, root, "ssh-client-signer/roles/human", map[string]any{
+		"key_type": "ca", "allow_user_certificates": true, "allowed_users": "env:other", "allowed_user_key_lengths": map[string]any{"ec": 384},
+	})
+	user, key := userToken(t, root), p384PubKey(t)
+	for name, tc := range map[string]struct {
+		b                      *Backend
+		token, principal, role string
+		key                    ssh.PublicKey
+		denied                 bool
+	}{
+		"principal refused by the role":   {b, user, "env:infra", "human", key, true},
+		"principal refused by the policy": {b, user, "env:public", "human", key, true},
+		"unknown role":                    {b, rootToken, "env:infra", "missing", key, true},
+		"malformed key":                   {b, user, "env:infra", "human", malformedKey{key}, true},
+		"invalid token":                   {b, "nonsense", "env:infra", "human", key, false},
+		"server unreachable":              {down, user, "env:infra", "human", key, false},
+	} {
+		_, err := tc.b.Sign(t.Context(), &backend.Session{Token: tc.token, ExpiresAt: time.Now().Add(time.Hour)},
+			backend.SignRequest{PublicKey: tc.key, Principals: []string{tc.principal}, Role: tc.role})
+		t.Logf("%s: %v", name, err)
+		if err == nil || errors.Is(err, backend.ErrKeyRefused) || errors.Is(err, backend.ErrDenied) != tc.denied {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestKeyTypeRefused(t *testing.T) {
+	const prefix = "public_key failed to meet the key requirements: "
+	for _, tc := range []struct {
+		status int
+		errs   []string
+		want   bool
+	}{
+		{400, []string{prefix + "key of type ecdsa is not allowed"}, true},     // OpenBao, Vault 1.10+
+		{400, []string{prefix + "key type of ecdsa is not allowed"}, true},     // Vault 1.4 to 1.8
+		{400, []string{prefix + "public key type of ec is not allowed"}, true}, // unknown to the server
+		{400, []string{prefix + "key is of an invalid size: 384"}, true},
+		{400, []string{prefix + "something new"}, false},
+		{400, []string{"failed to parse public_key as SSH key: unknown algorithm"}, false},
+		{400, []string{"env:x is not a valid value for valid_principals"}, false},
+		{400, []string{prefix + "key of type ecdsa is not allowed", "another error"}, false},
+		{403, []string{prefix + "key of type ecdsa is not allowed"}, false},
+		{500, []string{prefix + "key of type ecdsa is not allowed"}, false},
+	} {
+		if got := keyTypeRefused(&api.ResponseError{StatusCode: tc.status, Errors: tc.errs}); got != tc.want {
+			t.Errorf("%d %q: got %v", tc.status, tc.errs, got)
+		}
+	}
+	if keyTypeRefused(errors.New(prefix + "key of type ecdsa is not allowed")) {
+		t.Error("matched an error that is not from the server")
 	}
 }
 

@@ -59,6 +59,55 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+func TestKeyType(t *testing.T) {
+	for _, tc := range []struct{ global, context, want string }{
+		{"", "", "ecdsa-p384"},
+		{"ed25519", "", "ed25519"},
+		{"", "ed25519", "ed25519"},
+		{"ed25519", "ecdsa-p384", "ecdsa-p384"},
+	} {
+		ctx := &Context{Address: "https://x", KeyType: tc.context}
+		cfg := &Config{Agent: Agent{KeyType: tc.global}, Contexts: map[string]*Context{"c": ctx}}
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := cfg.KeyTypeFor(ctx); err != nil || got.Name != tc.want {
+			t.Errorf("%+v: got %s, %v", tc, got.Name, err)
+		}
+	}
+	// The agent chooses P-256 by itself in some TPMs; nobody can ask for it.
+	for _, bad := range []string{"ecdsa-p256", "rsa-3072", "Ed25519"} {
+		err := (&Config{Agent: Agent{KeyType: bad}}).Validate()
+		if err == nil || !strings.Contains(err.Error(), "agent.key_type") || !strings.Contains(err.Error(), "ecdsa-p384 or ed25519") {
+			t.Errorf("agent.key_type %s: %v", bad, err)
+		}
+		if err := (&Config{Contexts: map[string]*Context{"c": {Address: "https://x", KeyType: bad}}}).Validate(); err == nil {
+			t.Errorf("accepted key_type %s", bad)
+		}
+	}
+}
+
+func TestKeyTypeFallback(t *testing.T) {
+	c, _ := layered(t, "agent: {key_type_fallback: false}", `
+agent: {key_type_fallback: true}
+contexts:
+  plain: {address: https://bao.example.com}
+  own: {address: https://bao.example.com, key_type_fallback: true}
+`)
+	if c.KeyTypeFallbackFor(c.Contexts["plain"]) || c.KeyTypeFallbackFor(nil) {
+		t.Error("the system file's false was not enforced")
+	}
+	if !c.KeyTypeFallbackFor(c.Contexts["own"]) {
+		t.Error("the context's own setting must win")
+	}
+	if !(&Config{}).KeyTypeFallbackFor(&Context{}) {
+		t.Error("the fallback must be on by default")
+	}
+	if (&Config{Agent: Agent{KeyType: "ecdsa-p384"}}).KeyTypeFallbackFor(&Context{}) {
+		t.Error("an explicit key_type must be strict")
+	}
+}
+
 func TestPersonalKeys(t *testing.T) {
 	c, file := layered(t, "", `
 contexts:

@@ -3,7 +3,9 @@ package openbao
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rsa"
 	"errors"
 	"fmt"
@@ -32,24 +34,32 @@ func (b *Backend) ImportPersonal(ctx context.Context, s *backend.Session, name s
 		if len(k) == ed25519.PrivateKeySize && k.Equal(ed25519.NewKeyFromSeed(k.Seed())) {
 			return b.createPersonal(ctx, s, name, "ed25519", k)
 		}
+	case *ecdsa.PrivateKey:
+		if k != nil && k.Curve == elliptic.P384() {
+			return b.createPersonal(ctx, s, name, "ecdsa-p384", k)
+		}
 	case *rsa.PrivateKey:
 		if k != nil && k.N != nil && k.Validate() == nil {
 			return b.createPersonal(ctx, s, name, fmt.Sprintf("rsa-%d", k.N.BitLen()), k)
 		}
 	}
-	return backend.PersonalKey{}, errors.New("expected a valid Ed25519 or RSA private key")
+	return backend.PersonalKey{}, errors.New("expected a valid ECDSA P-384, Ed25519 or RSA private key")
 }
 
 func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, keyType string, private crypto.Signer) (backend.PersonalKey, error) {
 	var zero backend.PersonalKey
-	switch keyType {
-	case "ed25519", "rsa-2048", "rsa-3072", "rsa-4096":
-	default:
-		return zero, errors.New("key type must be ed25519, rsa-2048, rsa-3072 or rsa-4096")
+	if err := backend.CheckPersonalKeyType(keyType); err != nil {
+		return zero, err
 	}
 	owner, err := b.keyOwner(ctx, s, name)
 	if err != nil {
 		return zero, err
+	}
+	if strings.HasPrefix(name, newerPrefix) {
+		return zero, fmt.Errorf("key names cannot start with %q", newerPrefix)
+	}
+	if keyType == "ecdsa-p384" && len(name) > maxNewName {
+		return zero, errNameTooLong
 	}
 	// Check both stores: removed keys still exist in Transit, and a stale
 	// index entry would expose the new key before verification.
@@ -57,7 +67,7 @@ func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, 
 	if err != nil {
 		return zero, err
 	}
-	if slices.Contains(names, name) {
+	if slices.ContainsFunc(names, isEntryFor(name)) {
 		return zero, fmt.Errorf("key %q is already enrolled", name)
 	}
 	if len(names) >= maxPersonalKeys {
@@ -92,7 +102,17 @@ func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, 
 	}
 	resp, err := c.Logical().WriteWithContext(ctx, path, params)
 	if err != nil {
-		return zero, fmt.Errorf("creating Transit key %q: %w", name, b.classify(ctx, s, err))
+		err = b.classify(ctx, s, err)
+		if errors.Is(err, backend.ErrDenied) {
+			err = fmt.Errorf("%w; the policy must allow Transit type %q", err, keyType)
+			if keyType == "ecdsa-p384" {
+				err = fmt.Errorf(`%w, and hash_algorithm "sha2-384" to sign with it`, err)
+			}
+			if private == nil {
+				err = fmt.Errorf("%w, or choose another type with -type", err)
+			}
+		}
+		return zero, fmt.Errorf("creating Transit key %q: %w", name, err)
 	}
 	// Transit can return success with a warning for an existing key.
 	if resp != nil && len(resp.Warnings) != 0 {
@@ -109,7 +129,7 @@ func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, 
 		if expected != nil && ssh.FingerprintSHA256(key.PublicKey) != ssh.FingerprintSHA256(expected) {
 			return zero, fmt.Errorf("imported key %q has a different fingerprint; refusing to enroll it", name)
 		}
-		err = b.changeIndex(ctx, s, owner, name, true)
+		err = b.changeIndex(ctx, s, owner, name, indexEntry(key), entriesFor(key))
 	}
 	if err != nil {
 		return zero, fmt.Errorf("created Transit key %q but could not enroll it: %w; verify the key and run certssh keys add %s", name, err, name)
@@ -118,8 +138,11 @@ func (b *Backend) createPersonal(ctx context.Context, s *backend.Session, name, 
 }
 
 func matchesPersonalType(public ssh.PublicKey, keyType string) bool {
-	if keyType == "ed25519" {
+	switch keyType {
+	case "ed25519":
 		return public.Type() == ssh.KeyAlgoED25519
+	case "ecdsa-p384":
+		return public.Type() == ssh.KeyAlgoECDSA384
 	}
 	pub, ok := public.(ssh.CryptoPublicKey)
 	if !ok {
@@ -149,7 +172,11 @@ func (b *Backend) AddPersonal(ctx context.Context, s *backend.Session, name stri
 	if key.PublicKey == nil {
 		return backend.PersonalKey{}, fmt.Errorf("no Transit key named %q", name)
 	}
-	if err := b.changeIndex(ctx, s, owner, name, true); err != nil {
+	entry := indexEntry(key)
+	if !backend.ValidKeyName(entry) {
+		return backend.PersonalKey{}, errNameTooLong
+	}
+	if err := b.changeIndex(ctx, s, owner, name, entry, entriesFor(key)); err != nil {
 		return backend.PersonalKey{}, err
 	}
 	return key, nil
@@ -161,11 +188,45 @@ func (b *Backend) RemovePersonal(ctx context.Context, s *backend.Session, name s
 	if err != nil {
 		return err
 	}
-	return b.changeIndex(ctx, s, owner, name, false)
+	// Which entry is this key's? Hiding a key must also work when it is gone or
+	// unusable, so any failure to read it leaves both.
+	mine := isEntryFor(name)
+	if key, err := b.readPersonalKey(ctx, s, owner, name); err == nil && key.PublicKey != nil {
+		mine = entriesFor(key)
+	}
+	return b.changeIndex(ctx, s, owner, name, "", mine)
 }
 
-// Only retry a conflicting KV write. Never repeat a Transit operation.
-func (b *Backend) changeIndex(ctx context.Context, s *backend.Session, owner, name string, add bool) error {
+// maxNewName leaves room for newerPrefix in the 64 characters of an entry.
+const maxNewName = 64 - len(newerPrefix)
+
+var errNameTooLong = fmt.Errorf("the name of an ecdsa-p384 key must be at most %d characters", maxNewName)
+
+// indexEntry is how the index lists a key.
+func indexEntry(k backend.PersonalKey) string {
+	if readableByV09(k.PublicKey) {
+		return k.Name
+	}
+	return newerPrefix + k.Name
+}
+
+// isEntryFor matches both ways the index can list a key.
+func isEntryFor(name string) func(string) bool {
+	return func(entry string) bool { return entry == name || entry == newerPrefix+name }
+}
+
+// entriesFor matches the entries that stand for a key. For a type 0.9 can read,
+// one with the prefix is another key, whose name starts with it.
+func entriesFor(k backend.PersonalKey) func(string) bool {
+	if readableByV09(k.PublicKey) {
+		return func(entry string) bool { return entry == k.Name }
+	}
+	return isEntryFor(k.Name)
+}
+
+// changeIndex replaces the entries that are mine with entry, or removes them
+// when it is empty. Only retry a conflicting KV write. Never repeat a Transit operation.
+func (b *Backend) changeIndex(ctx context.Context, s *backend.Session, owner, name, entry string, mine func(string) bool) error {
 	c, err := b.with(s.Token)
 	if err != nil {
 		return err
@@ -175,20 +236,22 @@ func (b *Backend) changeIndex(ctx context.Context, s *backend.Session, owner, na
 		if err != nil {
 			return err
 		}
-		i := slices.Index(names, name)
-		if add {
-			if i >= 0 {
-				return nil
-			}
+		before := slices.Clone(names)
+		i := slices.IndexFunc(names, mine)
+		names = slices.DeleteFunc(names, mine)
+		switch {
+		case entry == "" && i < 0:
+			return fmt.Errorf("key %q is not enrolled", name)
+		case entry != "" && i < 0:
 			if len(names) >= maxPersonalKeys {
 				return errors.New("personal key index is full")
 			}
-			names = append(names, name)
-		} else {
-			if i < 0 {
-				return fmt.Errorf("key %q is not enrolled", name)
-			}
-			names = slices.Delete(names, i, i+1)
+			names = append(names, entry)
+		case entry != "":
+			names = slices.Insert(names, i, entry)
+		}
+		if slices.Equal(names, before) {
+			return nil
 		}
 		_, err = c.Logical().WriteWithContext(ctx, b.indexPath(s, owner), map[string]any{
 			"options": map[string]int{"cas": version},
